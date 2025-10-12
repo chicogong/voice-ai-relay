@@ -1,0 +1,2746 @@
+# Voice AI Relay 技术设计文档
+
+## 目录
+
+- [1. 系统概述](#1-系统概述)
+- [2. 架构设计](#2-架构设计)
+- [3. 协议设计](#3-协议设计)
+- [4. 核心模块](#4-核心模块)
+- [5. 回调机制](#5-回调机制)
+- [6. 数据流设计](#6-数据流设计)
+- [7. 性能优化](#7-性能优化)
+- [8. 部署方案](#8-部署方案)
+- [附录A：前端实现指南](#附录a前端实现指南)
+- [附录B：VAD详细实现](#附录bvad详细实现)
+
+---
+
+## 1. 系统概述
+
+### 1.1 产品定位
+
+Voice AI Relay 是一个**实时语音AI中继系统**，提供语音输入到AI回复的完整链路：
+
+```
+录音 → 语音检测(VAD) → 语音识别(ASR) → AI对话(LLM) → 语音合成(TTS) → 播放
+```
+
+### 1.2 核心特性
+
+| 特性 | 说明 |
+|------|------|
+| **实时处理** | 端到端延迟 < 2秒 |
+| **极简协议** | 6种消息类型，易于集成 |
+| **通用设计** | 支持任何 ASR/LLM/TTS 服务 |
+| **回调机制** | 支持自定义处理逻辑 |
+| **流式传输** | 音频/文本流式处理 |
+
+### 1.3 技术栈
+
+```yaml
+# 推荐技术栈
+后端: Python + WebSocket
+VAD: WebRTC VAD
+ASR: Whisper (本地) / Azure Speech (云端)
+LLM: OpenAI GPT / Ollama (本地)
+TTS: Edge TTS (免费) / Azure TTS (生产)
+部署: Docker + Kubernetes
+```
+
+---
+
+## 2. 架构设计
+
+### 2.1 总体架构
+
+```
+┌─────────────────────────────────────────────────────────┐
+│                      客户端层                             │
+│  ┌─────────┐  ┌─────────┐  ┌─────────┐  ┌─────────┐  │
+│  │ 浏览器  │  │  移动端 │  │  桌面端 │  │  IoT    │  │
+│  └────┬────┘  └────┬────┘  └────┬────┘  └────┬────┘  │
+└───────┼───────────┼───────────┼───────────┼──────────┘
+        │           │           │           │
+        └───────────┴───────────┴───────────┘
+                    │ WebSocket
+        ┌───────────▼───────────┐
+        │      中继服务层        │
+        │  ┌─────────────────┐  │
+        │  │  WebSocket 网关  │  │
+        │  └────────┬────────┘  │
+        │           │            │
+        │  ┌────────▼────────┐  │
+        │  │   会话管理器     │  │
+        │  └────────┬────────┘  │
+        └───────────┼───────────┘
+                    │
+        ┌───────────▼───────────┐
+        │      处理管道层        │
+        │  ┌─────┐  ┌─────┐    │
+        │  │ VAD │→ │ ASR │    │
+        │  └─────┘  └─────┘    │
+        │      ↓       ↓        │
+        │  ┌─────┐  ┌─────┐    │
+        │  │ LLM │→ │ TTS │    │
+        │  └─────┘  └─────┘    │
+        └───────────┼───────────┘
+                    │
+        ┌───────────▼───────────┐
+        │     回调插件层         │
+        │  ┌─────────────────┐  │
+        │  │  业务回调处理器   │  │
+        │  └─────────────────┘  │
+        └───────────────────────┘
+```
+
+### 2.2 核心组件
+
+#### 2.2.1 会话管理器
+
+```python
+class SessionManager:
+    """会话管理器"""
+
+    def __init__(self):
+        self.sessions = {}
+        self.callbacks = {}
+
+    def create_session(self, websocket) -> Session:
+        """创建会话"""
+        pass
+
+    def get_session(self, session_id) -> Session:
+        """获取会话"""
+        pass
+
+    def register_callback(self, event, callback):
+        """注册回调"""
+        pass
+```
+
+#### 2.2.2 处理管道
+
+```python
+class ProcessingPipeline:
+    """处理管道"""
+
+    def __init__(self):
+        self.vad = VADProcessor()
+        self.asr = ASRProcessor()
+        self.llm = LLMProcessor()
+        self.tts = TTSProcessor()
+
+    async def process_audio(self, audio_data):
+        """处理音频数据"""
+        # VAD → ASR → LLM → TTS
+        pass
+```
+
+### 2.3 目录结构
+
+```
+voice-ai-relay/
+├── server/                 # 服务端
+│   ├── core/              # 核心模块
+│   │   ├── session.py     # 会话管理
+│   │   ├── pipeline.py    # 处理管道
+│   │   └── callback.py    # 回调管理
+│   ├── processors/        # 处理器
+│   │   ├── vad.py
+│   │   ├── asr.py
+│   │   ├── llm.py
+│   │   └── tts.py
+│   ├── plugins/           # 插件
+│   │   ├── logger.py      # 日志插件
+│   │   ├── storage.py     # 存储插件
+│   │   └── analytics.py   # 分析插件
+│   └── main.py            # 入口
+├── client/                # 客户端
+│   ├── web/              # 网页端
+│   └── sdk/              # SDK
+├── config/               # 配置
+│   └── config.yaml
+└── docs/                 # 文档
+```
+
+---
+
+## 3. 协议设计
+
+### 3.1 消息格式
+
+```json
+{
+  "type": "消息类型",
+  "data": "消息内容"
+}
+```
+
+### 3.2 消息类型
+
+| 类型 | 方向 | 说明 | 示例 |
+|------|------|------|------|
+| `init` | C→S | 初始化连接 | `{"type":"init"}` |
+| `ready` | S→C | 连接就绪 | `{"type":"ready","data":{"session":"id"}}` |
+| `audio` | C→S | 音频数据 | `{"type":"audio","data":"base64"}` |
+| `text` | S→C | 识别结果 | `{"type":"text","data":"你好"}` |
+| `reply` | S→C | AI回复 | `{"type":"reply","data":"你好!"}` |
+| `voice` | S→C | 语音回复 | `{"type":"voice","data":"base64"}` |
+
+### 3.3 完整交互流程
+
+```
+客户端                    服务器                    回调插件
+  │                         │                         │
+  ├──→ init ───────────────→│                         │
+  │                         ├──→ on_connect ─────────→│
+  ←─── ready ←──────────────┤                         │
+  │                         │                         │
+  ├──→ audio ──────────────→│                         │
+  │                         ├──→ on_audio_received ──→│
+  │                         │                         │
+  │                         │ VAD检测                 │
+  │                         ├──→ on_speech_start ────→│
+  │                         │                         │
+  │                         │ ASR识别                 │
+  ←─── text ←───────────────┤                         │
+  │                         ├──→ on_text_received ───→│
+  │                         │                         │
+  │                         │ LLM处理                 │
+  ←─── reply ←──────────────┤                         │
+  │                         ├──→ on_llm_response ────→│
+  │                         │                         │
+  │                         │ TTS合成                 │
+  ←─── voice ←──────────────┤                         │
+  │                         ├──→ on_tts_generated ───→│
+  │                         │                         │
+```
+
+### 3.4 二进制协议（音频数据）
+
+```
+音频帧格式:
+┌──────┬──────────┬───────────┐
+│ 类型 │   长度   │   数据    │
+│ 1B   │   4B     │   NB      │
+└──────┴──────────┴───────────┘
+
+类型:
+0x01 - PCM音频数据
+0x02 - Opus音频数据
+
+长度: 小端序32位整数
+数据: 音频原始数据
+```
+
+---
+
+## 4. 核心模块
+
+### 4.1 VAD模块（语音活动检测）
+
+#### 4.1.1 VAD概述
+
+**VAD (Voice Activity Detection)** 用于区分音频中的语音和非语音（静音、噪音），是实时对话系统的关键组件。
+
+**作用**：
+- 🎯 节省带宽：只传输有语音的音频
+- 💰 降低成本：减少ASR/LLM调用次数
+- ⚡ 降低延迟：及时触发ASR处理
+- 🎭 提升体验：准确判断用户说话的开始和结束
+
+#### 4.1.2 VAD方案选择
+
+| 方案 | 准确率 | 延迟 | CPU | 适用场景 |
+|------|--------|------|-----|----------|
+| **WebRTC VAD** | ⭐⭐⭐ | <50ms | 极低 | 实时对话（推荐） |
+| **Silero VAD** | ⭐⭐⭐⭐⭐ | <100ms | 中等 | 高精度需求 |
+| **能量检测** | ⭐⭐ | <10ms | 极低 | 快速原型 |
+| **PyAnnote** | ⭐⭐⭐⭐⭐ | <200ms | 高 | 会议场景 |
+| **Azure/云端** | ⭐⭐⭐⭐⭐ | <100ms | 无 | 云服务 |
+
+**推荐配置**：
+- **客户端（可选）**: 能量检测（预判）
+- **服务端（主要）**: WebRTC VAD（实时性）
+- **服务端（备用）**: Silero VAD（高精度）
+
+#### 4.1.3 接口设计
+
+```python
+class VADProcessor:
+    """语音活动检测"""
+
+    def __init__(self, config: dict):
+        self.engine = config.get('engine', 'webrtc')  # webrtc / silero / energy
+        self.mode = config.get('mode', 2)  # 0(宽松) - 3(严格)
+
+        # 状态追踪
+        self.is_speaking = False
+        self.speech_frames = 0
+        self.silence_frames = 0
+
+        # 阈值配置
+        self.speech_threshold = config.get('speech_threshold', 5)  # 连续N帧确认
+        self.silence_threshold = config.get('silence_threshold', 20)  # 连续N帧结束
+
+        # 初始化VAD引擎
+        self._init_engine()
+
+    def _init_engine(self):
+        """初始化VAD引擎"""
+        if self.engine == 'webrtc':
+            import webrtcvad
+            self.vad = webrtcvad.Vad(self.mode)
+        elif self.engine == 'silero':
+            import torch
+            self.vad, utils = torch.hub.load(
+                repo_or_dir='snakers4/silero-vad',
+                model='silero_vad'
+            )
+        elif self.engine == 'energy':
+            self.vad = None  # 使用自定义能量检测
+
+    def process(self, audio_chunk: bytes) -> dict:
+        """
+        处理音频块
+
+        Args:
+            audio_chunk: PCM16格式音频（20-60ms）
+
+        Returns:
+            {
+                'is_speech': bool,      # 当前帧是否是语音
+                'speech_start': bool,   # 是否是语音开始
+                'speech_end': bool,     # 是否是语音结束
+                'confidence': float,    # 置信度(0-1)
+                'speaking': bool        # 当前是否在说话状态
+            }
+        """
+        if self.engine == 'webrtc':
+            return self._process_webrtc(audio_chunk)
+        elif self.engine == 'silero':
+            return self._process_silero(audio_chunk)
+        elif self.engine == 'energy':
+            return self._process_energy(audio_chunk)
+
+    def _process_webrtc(self, audio_chunk: bytes) -> dict:
+        """WebRTC VAD处理"""
+        # 检测当前帧
+        is_speech = self.vad.is_speech(audio_chunk, 16000)
+
+        speech_start = False
+        speech_end = False
+
+        if is_speech:
+            self.speech_frames += 1
+            self.silence_frames = 0
+
+            # 检测语音开始
+            if not self.is_speaking and self.speech_frames >= self.speech_threshold:
+                self.is_speaking = True
+                speech_start = True
+        else:
+            self.silence_frames += 1
+            self.speech_frames = 0
+
+            # 检测语音结束
+            if self.is_speaking and self.silence_frames >= self.silence_threshold:
+                self.is_speaking = False
+                speech_end = True
+
+        return {
+            'is_speech': is_speech,
+            'speech_start': speech_start,
+            'speech_end': speech_end,
+            'confidence': 0.9 if is_speech else 0.1,
+            'speaking': self.is_speaking
+        }
+
+    def _process_silero(self, audio_chunk: bytes) -> dict:
+        """Silero VAD处理（高精度）"""
+        import numpy as np
+        import torch
+
+        # PCM16 → float32
+        audio = np.frombuffer(audio_chunk, dtype=np.int16).astype(np.float32) / 32768.0
+        audio_tensor = torch.from_numpy(audio)
+
+        # 推理
+        with torch.no_grad():
+            speech_prob = self.vad(audio_tensor, 16000).item()
+
+        is_speech = speech_prob > 0.5
+
+        # 状态追踪（同WebRTC逻辑）
+        speech_start = False
+        speech_end = False
+
+        if is_speech:
+            self.speech_frames += 1
+            self.silence_frames = 0
+            if not self.is_speaking and self.speech_frames >= self.speech_threshold:
+                self.is_speaking = True
+                speech_start = True
+        else:
+            self.silence_frames += 1
+            self.speech_frames = 0
+            if self.is_speaking and self.silence_frames >= self.silence_threshold:
+                self.is_speaking = False
+                speech_end = True
+
+        return {
+            'is_speech': is_speech,
+            'speech_start': speech_start,
+            'speech_end': speech_end,
+            'confidence': speech_prob,
+            'speaking': self.is_speaking
+        }
+
+    def _process_energy(self, audio_chunk: bytes) -> dict:
+        """能量检测VAD（简单快速）"""
+        import numpy as np
+
+        # 计算RMS能量
+        audio = np.frombuffer(audio_chunk, dtype=np.int16).astype(np.float32) / 32768.0
+        energy = np.sqrt(np.mean(audio**2))
+
+        # 简单阈值判断
+        threshold = 0.01
+        is_speech = energy > threshold
+
+        # 状态追踪
+        speech_start = False
+        speech_end = False
+
+        if is_speech:
+            self.speech_frames += 1
+            self.silence_frames = 0
+            if not self.is_speaking and self.speech_frames >= self.speech_threshold:
+                self.is_speaking = True
+                speech_start = True
+        else:
+            self.silence_frames += 1
+            self.speech_frames = 0
+            if self.is_speaking and self.silence_frames >= self.silence_threshold:
+                self.is_speaking = False
+                speech_end = True
+
+        return {
+            'is_speech': is_speech,
+            'speech_start': speech_start,
+            'speech_end': speech_end,
+            'confidence': min(energy / threshold, 1.0),
+            'speaking': self.is_speaking
+        }
+
+    def reset(self):
+        """重置状态"""
+        self.is_speaking = False
+        self.speech_frames = 0
+        self.silence_frames = 0
+        if hasattr(self.vad, 'reset_states'):
+            self.vad.reset_states()
+```
+
+#### 4.1.4 配置参数
+
+```yaml
+vad:
+  # VAD引擎选择
+  engine: webrtc           # webrtc / silero / energy / azure
+
+  # WebRTC VAD配置
+  mode: 2                  # 0(宽松) - 3(严格)
+
+  # 状态追踪参数
+  speech_threshold: 5      # 连续N帧有声音确认开始
+  silence_threshold: 20    # 连续N帧静音确认结束
+
+  # 帧参数
+  frame_duration: 30       # 帧长度(ms): 10, 20, 30
+
+  # Silero VAD配置（高精度场景）
+  silero:
+    threshold: 0.5         # 语音概率阈值
+    min_speech_duration: 250  # 最小语音时长(ms)
+    min_silence_duration: 500 # 最小静音时长(ms)
+
+  # 能量检测配置（简单场景）
+  energy:
+    threshold: 0.01        # 能量阈值
+    adaptive: true         # 自适应阈值
+```
+
+#### 4.1.5 使用示例
+
+```python
+# 初始化VAD
+vad_config = {
+    'engine': 'webrtc',
+    'mode': 2,
+    'speech_threshold': 5,
+    'silence_threshold': 20
+}
+vad = VADProcessor(vad_config)
+
+# 音频处理循环
+audio_buffer = []
+
+while True:
+    # 读取音频帧 (30ms @ 16kHz = 960 samples = 1920 bytes)
+    pcm_frame = read_audio_frame()
+
+    # VAD处理
+    result = vad.process(pcm_frame)
+
+    if result['speech_start']:
+        print("🎤 用户开始说话")
+        audio_buffer = []
+
+    if result['speaking']:
+        # 累积音频
+        audio_buffer.append(pcm_frame)
+
+    if result['speech_end']:
+        print("🔇 用户停止说话")
+        # 发送到ASR
+        complete_audio = b''.join(audio_buffer)
+        text = await asr.recognize(complete_audio)
+        print(f"识别结果: {text}")
+        audio_buffer = []
+```
+
+#### 4.1.6 混合VAD策略（生产环境推荐）
+
+```python
+class HybridVAD:
+    """混合VAD - 结合多种方法"""
+
+    def __init__(self):
+        # 第一级：能量检测（快速预判）
+        self.energy_vad = VADProcessor({'engine': 'energy'})
+
+        # 第二级：WebRTC VAD（主要判断）
+        self.webrtc_vad = VADProcessor({'engine': 'webrtc', 'mode': 2})
+
+        # 第三级：Silero VAD（高噪音环境按需启用）
+        self.silero_vad = None
+
+        # 环境检测
+        self.noise_level = 0
+
+    def process(self, audio_chunk: bytes) -> dict:
+        """多级处理"""
+        results = []
+
+        # Level 1: 能量检测（始终执行，最快）
+        energy_result = self.energy_vad.process(audio_chunk)
+
+        # Level 2: WebRTC VAD（能量通过后执行）
+        if energy_result['energy'] > 0.002:
+            webrtc_result = self.webrtc_vad.process(audio_chunk)
+            return webrtc_result
+
+        return energy_result
+```
+
+#### 4.1.7 性能指标
+
+| 引擎 | 延迟 | CPU占用 | 内存占用 | 准确率 | 推荐场景 |
+|------|------|---------|----------|--------|----------|
+| WebRTC | <10ms | <1% | <10MB | 85-90% | ✅ 实时对话 |
+| Silero | <50ms | 5-10% | ~100MB | 95%+ | 高精度/高噪音 |
+| 能量检测 | <5ms | <0.5% | <1MB | 70-80% | 简单场景 |
+| 混合策略 | <15ms | 1-2% | <20MB | 90%+ | ✅ 生产环境 |
+
+#### 4.1.8 VAD完整实现
+
+详细实现请参考：[VAD_IMPLEMENTATION.md](./VAD_IMPLEMENTATION.md)
+
+包含以下内容：
+- ✅ WebRTC VAD完整实现（Python + JavaScript）
+- ✅ Silero VAD实现（流式和批处理）
+- ✅ 10种VAD方案对比（PyAnnote、NeMo、SpeechBrain等）
+- ✅ 频谱分析VAD、自定义LSTM VAD
+- ✅ 唤醒词+VAD组合方案
+- ✅ 完整的WebSocket集成代码
+- ✅ 性能优化和参数调优指南
+
+### 4.2 ASR模块
+
+#### 4.2.1 接口设计
+
+```python
+class ASRProcessor:
+    """语音识别"""
+
+    def __init__(self, config: dict):
+        self.engine = config.get('engine', 'whisper')
+        self.model = config.get('model', 'base')
+
+    async def recognize(self, audio_data: bytes) -> str:
+        """
+        识别音频
+        返回: 识别文本
+        """
+        pass
+
+    async def stream_recognize(self, audio_stream) -> AsyncGenerator[str]:
+        """流式识别"""
+        pass
+```
+
+#### 4.2.2 配置参数
+
+```yaml
+asr:
+  engine: whisper          # whisper / azure / google
+  model: base              # tiny/base/small/medium/large
+  language: zh-CN
+  enable_streaming: true   # 启用流式识别
+  chunk_size: 500          # 流式块大小(ms)
+```
+
+### 4.3 LLM模块
+
+#### 4.3.1 接口设计
+
+```python
+class LLMProcessor:
+    """大语言模型"""
+
+    def __init__(self, config: dict):
+        self.provider = config.get('provider', 'openai')
+        self.model = config.get('model', 'gpt-3.5-turbo')
+
+    async def generate(self, text: str, context: list) -> str:
+        """
+        生成回复
+        参数:
+            text: 输入文本
+            context: 对话历史
+        返回: 回复文本
+        """
+        pass
+
+    async def stream_generate(self, text: str) -> AsyncGenerator[str]:
+        """流式生成"""
+        pass
+```
+
+#### 4.3.2 配置参数
+
+```yaml
+llm:
+  provider: openai         # openai / anthropic / local
+  model: gpt-3.5-turbo
+  temperature: 0.7
+  max_tokens: 200
+  enable_streaming: true   # 启用流式输出
+  system_prompt: "你是一个有帮助的助手"
+```
+
+### 4.4 TTS模块
+
+#### 4.4.1 接口设计
+
+```python
+class TTSProcessor:
+    """语音合成"""
+
+    def __init__(self, config: dict):
+        self.engine = config.get('engine', 'edge-tts')
+        self.voice = config.get('voice', 'zh-CN-XiaoxiaoNeural')
+
+    async def synthesize(self, text: str) -> bytes:
+        """
+        合成语音
+        返回: MP3音频数据
+        """
+        pass
+
+    async def stream_synthesize(self, text: str) -> AsyncGenerator[bytes]:
+        """流式合成"""
+        pass
+```
+
+#### 4.4.2 配置参数
+
+```yaml
+tts:
+  engine: edge-tts         # edge-tts / azure / google
+  voice: zh-CN-XiaoxiaoNeural
+  speed: 1.0
+  pitch: 0
+  enable_streaming: true   # 启用流式合成
+```
+
+---
+
+## 5. 回调机制
+
+### 5.1 回调事件
+
+```python
+# 回调事件定义
+class CallbackEvents:
+    # 连接事件
+    ON_CONNECT = "on_connect"
+    ON_DISCONNECT = "on_disconnect"
+
+    # 音频事件
+    ON_AUDIO_RECEIVED = "on_audio_received"
+    ON_SPEECH_START = "on_speech_start"
+    ON_SPEECH_END = "on_speech_end"
+
+    # 处理事件
+    ON_TEXT_RECEIVED = "on_text_received"
+    ON_LLM_RESPONSE = "on_llm_response"
+    ON_TTS_GENERATED = "on_tts_generated"
+
+    # 错误事件
+    ON_ERROR = "on_error"
+```
+
+### 5.2 回调管理器
+
+```python
+class CallbackManager:
+    """回调管理器"""
+
+    def __init__(self):
+        self.handlers = {}
+
+    def register(self, event: str, handler: Callable):
+        """
+        注册回调
+
+        示例:
+            manager.register('on_text_received', my_handler)
+        """
+        if event not in self.handlers:
+            self.handlers[event] = []
+        self.handlers[event].append(handler)
+
+    async def trigger(self, event: str, data: dict):
+        """
+        触发回调
+
+        参数:
+            event: 事件名称
+            data: 事件数据
+        """
+        if event in self.handlers:
+            for handler in self.handlers[event]:
+                try:
+                    if asyncio.iscoroutinefunction(handler):
+                        await handler(data)
+                    else:
+                        handler(data)
+                except Exception as e:
+                    logger.error(f"回调执行错误: {e}")
+```
+
+### 5.3 使用示例
+
+#### 5.3.1 注册回调
+
+```python
+from server.core.callback import CallbackManager, CallbackEvents
+
+callback_manager = CallbackManager()
+
+# 监听音频接收
+@callback_manager.register(CallbackEvents.ON_AUDIO_RECEIVED)
+async def on_audio(data):
+    """保存音频到文件"""
+    session_id = data['session_id']
+    audio = data['audio']
+
+    # 保存到本地
+    with open(f'audio/{session_id}.pcm', 'ab') as f:
+        f.write(audio)
+
+# 监听文本识别
+@callback_manager.register(CallbackEvents.ON_TEXT_RECEIVED)
+async def on_text(data):
+    """发送到其他系统"""
+    text = data['text']
+
+    # 发送到消息队列
+    await redis.publish('asr_results', json.dumps({
+        'session_id': data['session_id'],
+        'text': text,
+        'timestamp': time.time()
+    }))
+
+# 监听LLM响应
+@callback_manager.register(CallbackEvents.ON_LLM_RESPONSE)
+async def on_llm_response(data):
+    """记录对话"""
+    await db.conversations.insert({
+        'session_id': data['session_id'],
+        'user_text': data['user_text'],
+        'assistant_text': data['response'],
+        'timestamp': time.time()
+    })
+```
+
+#### 5.3.2 HTTP回调
+
+```python
+class HTTPCallbackHandler:
+    """HTTP回调处理器"""
+
+    def __init__(self, url: str):
+        self.url = url
+        self.session = aiohttp.ClientSession()
+
+    async def __call__(self, data: dict):
+        """发送HTTP回调"""
+        try:
+            async with self.session.post(self.url, json=data) as resp:
+                if resp.status == 200:
+                    logger.info(f"回调成功: {self.url}")
+                else:
+                    logger.error(f"回调失败: {resp.status}")
+        except Exception as e:
+            logger.error(f"回调错误: {e}")
+
+# 注册HTTP回调
+http_handler = HTTPCallbackHandler('https://your-api.com/webhook')
+callback_manager.register(CallbackEvents.ON_TEXT_RECEIVED, http_handler)
+```
+
+#### 5.3.3 WebSocket转发
+
+```python
+class WebSocketForwarder:
+    """WebSocket转发器"""
+
+    def __init__(self, forward_url: str):
+        self.forward_url = forward_url
+        self.ws = None
+
+    async def connect(self):
+        """连接到转发目标"""
+        self.ws = await websockets.connect(self.forward_url)
+
+    async def __call__(self, data: dict):
+        """转发数据"""
+        if self.ws:
+            await self.ws.send(json.dumps(data))
+
+# 使用
+forwarder = WebSocketForwarder('ws://analytics-server.com/data')
+await forwarder.connect()
+callback_manager.register(CallbackEvents.ON_AUDIO_RECEIVED, forwarder)
+```
+
+### 5.4 配置回调
+
+```yaml
+# config.yaml
+callbacks:
+  # 音频回调
+  audio:
+    enabled: true
+    type: file                    # file / http / websocket
+    config:
+      path: /data/audio
+
+  # 文本回调
+  text:
+    enabled: true
+    type: http
+    config:
+      url: https://api.example.com/asr
+      method: POST
+      headers:
+        Authorization: Bearer token
+
+  # LLM回调
+  llm:
+    enabled: true
+    type: websocket
+    config:
+      url: ws://analytics.example.com/stream
+
+  # TTS回调
+  tts:
+    enabled: false
+```
+
+---
+
+## 6. 数据流设计
+
+### 6.1 音频数据流
+
+```
+客户端               服务器              回调系统
+  │                    │                    │
+  ├─ 采集音频(20ms)────→                    │
+  │                    ├─ 接收              │
+  │                    ├─ on_audio_received──→ 保存/转发
+  │                    │                    │
+  │                    ├─ VAD检测           │
+  │                    ├─ on_speech_start───→ 通知
+  │                    │                    │
+  │                    ├─ 缓冲音频          │
+  │                    │                    │
+  ├─ 继续发送─────────→                    │
+  │                    ├─ 继续缓冲          │
+  │                    │                    │
+  │                    ├─ VAD检测到结束    │
+  │                    ├─ on_speech_end────→ 通知
+  │                    │                    │
+  │                    ├─ ASR识别           │
+  ←── text ←───────────┤                    │
+  │                    ├─ on_text_received─→ 保存/分析
+  │                    │                    │
+```
+
+### 6.2 处理数据流
+
+```python
+# 数据流转换
+class DataPipeline:
+    """数据处理管道"""
+
+    async def process(self, audio_data: bytes):
+        """
+        音频 → VAD → ASR → LLM → TTS
+
+        在每个环节触发回调
+        """
+
+        # 1. 接收音频
+        await self.trigger_callback('on_audio_received', {
+            'audio': audio_data,
+            'format': 'pcm16',
+            'sample_rate': 16000
+        })
+
+        # 2. VAD检测
+        if self.vad.process(audio_data):
+            if not self.is_speaking:
+                await self.trigger_callback('on_speech_start', {
+                    'timestamp': time.time()
+                })
+                self.is_speaking = True
+
+        # 3. ASR识别（语音结束后）
+        if self.vad.is_speech_end():
+            text = await self.asr.recognize(self.audio_buffer)
+
+            await self.trigger_callback('on_text_received', {
+                'text': text,
+                'confidence': 0.95,
+                'language': 'zh-CN'
+            })
+
+        # 4. LLM处理
+        response = await self.llm.generate(text)
+
+        await self.trigger_callback('on_llm_response', {
+            'input': text,
+            'output': response,
+            'model': 'gpt-3.5-turbo'
+        })
+
+        # 5. TTS合成
+        audio = await self.tts.synthesize(response)
+
+        await self.trigger_callback('on_tts_generated', {
+            'text': response,
+            'audio': audio,
+            'voice': 'zh-CN-XiaoxiaoNeural'
+        })
+```
+
+### 6.3 数据格式
+
+#### 6.3.1 音频数据
+
+```python
+{
+    "type": "audio",
+    "session_id": "session-123",
+    "timestamp": 1234567890,
+    "data": {
+        "format": "pcm16",
+        "sample_rate": 16000,
+        "channels": 1,
+        "duration_ms": 20,
+        "size_bytes": 640,
+        "audio": b'binary_data'
+    }
+}
+```
+
+#### 6.3.2 文本数据
+
+```python
+{
+    "type": "text",
+    "session_id": "session-123",
+    "timestamp": 1234567890,
+    "data": {
+        "text": "你好",
+        "language": "zh-CN",
+        "confidence": 0.95,
+        "engine": "whisper",
+        "model": "base"
+    }
+}
+```
+
+#### 6.3.3 对话数据
+
+```python
+{
+    "type": "conversation",
+    "session_id": "session-123",
+    "timestamp": 1234567890,
+    "data": {
+        "user_input": "今天天气怎么样",
+        "assistant_reply": "今天天气不错，适合外出。",
+        "context": [
+            {"role": "user", "content": "你好"},
+            {"role": "assistant", "content": "你好！"}
+        ]
+    }
+}
+```
+
+---
+
+## 7. 性能优化
+
+### 7.1 延迟优化
+
+| 环节 | 优化前 | 优化后 | 方法 |
+|------|--------|--------|------|
+| 音频采集 | 40ms | 10ms | AudioWorklet |
+| 网络传输 | 100ms | 20ms | 二进制+TCP_NODELAY |
+| VAD检测 | 50ms | 5ms | 能量检测 |
+| ASR识别 | 500ms | 200ms | Whisper-tiny+流式 |
+| LLM响应 | 1500ms | 400ms | 流式+缓存 |
+| TTS合成 | 300ms | 80ms | Edge-TTS+流式 |
+| **总计** | **2490ms** | **715ms** | |
+
+### 7.2 并发优化
+
+```python
+# 并发处理管道
+class ConcurrentPipeline:
+    async def process(self, audio):
+        # 同时进行多个任务
+        tasks = [
+            self.vad.process(audio),
+            self.save_audio(audio),      # 回调保存
+            self.analytics.analyze(audio) # 回调分析
+        ]
+        await asyncio.gather(*tasks)
+```
+
+### 7.3 缓存优化
+
+```python
+# 多级缓存
+class CacheManager:
+    def __init__(self):
+        self.memory_cache = {}  # 内存缓存
+        self.redis_cache = None  # Redis缓存
+
+    async def get_llm_response(self, text):
+        # L1: 内存缓存
+        if text in self.memory_cache:
+            return self.memory_cache[text]
+
+        # L2: Redis缓存
+        cached = await self.redis_cache.get(f'llm:{text}')
+        if cached:
+            return cached
+
+        # L3: 实际调用
+        response = await self.llm.generate(text)
+
+        # 写入缓存
+        self.memory_cache[text] = response
+        await self.redis_cache.set(f'llm:{text}', response, ex=3600)
+
+        return response
+```
+
+---
+
+## 8. 部署方案
+
+### 8.1 单机部署
+
+```bash
+# 使用Docker
+docker run -p 8080:8080 \
+  -e OPENAI_API_KEY=sk-xxx \
+  -v ./config:/app/config \
+  -v ./data:/app/data \
+  voice-ai-relay
+```
+
+### 8.2 集群部署
+
+```yaml
+# kubernetes.yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: voice-relay
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: voice-relay
+  template:
+    metadata:
+      labels:
+        app: voice-relay
+    spec:
+      containers:
+      - name: voice-relay
+        image: voice-ai-relay:latest
+        ports:
+        - containerPort: 8080
+        env:
+        - name: CALLBACK_URL
+          value: "http://analytics-service/webhook"
+        resources:
+          requests:
+            memory: "1Gi"
+            cpu: "500m"
+          limits:
+            memory: "2Gi"
+            cpu: "1000m"
+```
+
+### 8.3 回调服务部署
+
+```python
+# callback_service.py - 独立的回调处理服务
+
+from fastapi import FastAPI
+from pydantic import BaseModel
+
+app = FastAPI()
+
+class CallbackData(BaseModel):
+    type: str
+    session_id: str
+    data: dict
+
+@app.post("/webhook")
+async def handle_callback(data: CallbackData):
+    """接收回调数据"""
+
+    if data.type == "text":
+        # 处理文本数据
+        await process_text(data.data)
+
+    elif data.type == "audio":
+        # 处理音频数据
+        await process_audio(data.data)
+
+    return {"status": "ok"}
+
+async def process_text(text_data):
+    """处理文本数据"""
+    # 保存到数据库
+    # 发送到消息队列
+    # 触发业务逻辑
+    pass
+```
+
+---
+
+## 附录
+
+### A. 完整配置示例
+
+```yaml
+# config.yaml - 完整配置
+server:
+  host: "0.0.0.0"
+  port: 8080
+  max_connections: 100
+
+audio:
+  format: "pcm16"
+  sample_rate: 16000
+  channels: 1
+  chunk_duration: 20
+
+vad:
+  engine: "webrtc"
+  mode: 3
+  min_speech_duration: 200
+  min_silence_duration: 500
+
+asr:
+  engine: "whisper"
+  model: "base"
+  language: "zh-CN"
+  enable_streaming: true
+
+llm:
+  provider: "openai"
+  model: "gpt-3.5-turbo"
+  temperature: 0.7
+  max_tokens: 200
+  enable_streaming: true
+
+tts:
+  engine: "edge-tts"
+  voice: "zh-CN-XiaoxiaoNeural"
+  speed: 1.0
+  enable_streaming: true
+
+callbacks:
+  audio:
+    enabled: true
+    type: "http"
+    config:
+      url: "http://callback-service/audio"
+
+  text:
+    enabled: true
+    type: "http"
+    config:
+      url: "http://callback-service/text"
+
+  llm:
+    enabled: true
+    type: "http"
+    config:
+      url: "http://callback-service/llm"
+
+performance:
+  enable_cache: true
+  cache_ttl: 3600
+  max_concurrent_sessions: 100
+  timeout: 30000
+```
+
+### B. 相关文档
+
+- **[PROTOCOL.md](./PROTOCOL.md)** - 完整协议规范（1697行）
+  - 10种消息类型详细定义
+  - JSON和二进制协议格式
+  - 完整的客户端实现示例（JavaScript + Python）
+  - 错误处理和重试策略
+  - 状态机定义
+  - 性能要求和安全规范
+
+- **[VAD_IMPLEMENTATION.md](./VAD_IMPLEMENTATION.md)** - VAD实现指南（1960行）
+  - WebRTC VAD 完整实现（Python + JavaScript）
+  - Silero VAD 实现（流式和批处理）
+  - 10种VAD方案对比（PyAnnote、NeMo、SpeechBrain、Kaldi等）
+  - 频谱分析VAD、自定义LSTM VAD
+  - 唤醒词+VAD组合方案
+  - 完整的WebSocket集成代码
+  - 性能优化和参数调优
+
+- **[README.md](./README.md)** - 快速开始指南
+  - 系统概述和技术栈
+  - 快速部署方式
+  - 客户端使用示例
+  - 成本估算
+
+---
+
+## 总结
+
+本设计文档提供了 Voice AI Relay 的完整技术方案：
+
+1. **架构清晰**: 分层设计，职责明确
+2. **协议简单**: 6种消息，易于理解
+3. **扩展性强**: 回调机制支持自定义处理
+4. **性能优化**: 延迟 < 1秒的优化方案
+5. **易于部署**: Docker/K8s 一键部署
+
+**核心创新点**:
+- ✅ 灵活的回调机制，支持音频/文本/对话数据转发
+- ✅ 流式处理设计，降低端到端延迟
+- ✅ 模块化架构，易于扩展和维护
+
+---
+
+## 附录A：前端实现指南
+
+### A.1 前端概述
+
+#### A.1.1 产品定位
+
+Voice AI Relay 前端是一个**实时语音对话界面**，提供简洁、流畅的语音交互体验。
+
+#### A.1.2 核心功能
+
+| 功能 | 说明 | 优先级 |
+|------|------|--------|
+| 🎤 **录音控制** | 一键开始/停止录音 | P0 |
+| 📊 **实时反馈** | 音频波形、状态显示 | P0 |
+| 💬 **对话显示** | 用户输入和AI回复 | P0 |
+| 🔊 **语音播放** | 自动播放TTS语音 | P0 |
+| ⚙️ **设置面板** | 配置语言、音色等 | P1 |
+| 📝 **历史记录** | 查看对话历史 | P1 |
+| 🌙 **主题切换** | 深色/浅色模式 | P2 |
+
+#### A.1.3 页面结构
+
+```
+┌─────────────────────────────────────────┐
+│              Header (顶部导航)           │
+│  Logo  |  Title  |  Settings  |  Theme  │
+├─────────────────────────────────────────┤
+│                                         │
+│          Conversation Area              │
+│         (对话显示区域)                   │
+│                                         │
+│  ┌───────────────────────────────────┐ │
+│  │ 🤖 AI: 你好！有什么可以帮助你的吗？ │ │
+│  └───────────────────────────────────┘ │
+│                                         │
+│  ┌───────────────────────────────────┐ │
+│  │ 👤 User: 今天天气怎么样？          │ │
+│  └───────────────────────────────────┘ │
+│                                         │
+│  ┌───────────────────────────────────┐ │
+│  │ 🤖 AI: 今天天气晴朗...             │ │
+│  │    [▶️ 播放语音]                   │ │
+│  └───────────────────────────────────┘ │
+│                                         │
+├─────────────────────────────────────────┤
+│          Control Panel (控制面板)        │
+│                                         │
+│    ┌────────────────────────┐          │
+│    │    Audio Waveform      │          │
+│    │    ▁▂▃▅▇▅▃▂▁          │          │
+│    └────────────────────────┘          │
+│                                         │
+│         ┌───────────┐                  │
+│         │  🎤 录音   │  ← 主按钮        │
+│         └───────────┘                  │
+│                                         │
+│    [状态: 等待中 / 录音中 / 处理中]     │
+│                                         │
+└─────────────────────────────────────────┘
+```
+
+### A.2 技术方案
+
+#### A.2.1 技术栈选择
+
+**方案A: 原生 HTML + JavaScript（推荐：简单场景）**
+
+**优点**：
+- 零依赖，加载快速
+- 易于部署和集成
+- 适合简单的语音对话场景
+
+**缺点**：
+- 代码组织性较差
+- 状态管理复杂
+
+**适用场景**：
+- 快速原型
+- 嵌入式集成
+- 简单的demo
+
+**方案B: Vue 3 + TypeScript（推荐：生产环境）**
+
+**优点**：
+- 响应式数据绑定
+- 组件化开发
+- TypeScript 类型安全
+- 完善的生态系统
+
+**缺点**：
+- 需要构建工具
+- 学习成本
+
+**适用场景**：
+- 功能复杂的应用
+- 团队协作
+- 长期维护
+
+**方案C: React + TypeScript（备选）**
+
+**优点**：
+- 生态丰富
+- 社区活跃
+- 灵活性高
+
+**缺点**：
+- 包体积较大
+- 概念较多
+
+#### A.2.2 推荐方案对比
+
+| 特性 | 原生 JS | Vue 3 | React |
+|------|---------|-------|-------|
+| 开发速度 | ⭐⭐⭐⭐⭐ | ⭐⭐⭐⭐ | ⭐⭐⭐ |
+| 维护性 | ⭐⭐ | ⭐⭐⭐⭐⭐ | ⭐⭐⭐⭐ |
+| 性能 | ⭐⭐⭐⭐⭐ | ⭐⭐⭐⭐ | ⭐⭐⭐⭐ |
+| 包体积 | 0KB | ~50KB | ~100KB |
+| 学习成本 | ⭐ | ⭐⭐ | ⭐⭐⭐ |
+
+### A.3 UI设计
+
+#### A.3.1 设计风格
+
+**设计原则**：
+- 🎨 简洁现代：扁平化设计，去除冗余元素
+- 🎯 功能突出：核心功能（录音按钮）视觉突出
+- 🌈 视觉反馈：清晰的状态指示和动画效果
+- 📱 响应式：适配各种屏幕尺寸
+
+#### A.3.2 配色方案
+
+**浅色主题**
+```css
+:root {
+  /* 主色调 */
+  --primary-color: #4F46E5;      /* 靛蓝色 - 主按钮 */
+  --primary-hover: #4338CA;      /* 悬停状态 */
+
+  /* 背景色 */
+  --bg-primary: #FFFFFF;         /* 主背景 */
+  --bg-secondary: #F9FAFB;       /* 次级背景 */
+  --bg-chat: #F3F4F6;            /* 对话气泡背景 */
+
+  /* 文本色 */
+  --text-primary: #111827;       /* 主文本 */
+  --text-secondary: #6B7280;     /* 次要文本 */
+  --text-muted: #9CA3AF;         /* 提示文本 */
+
+  /* 边框色 */
+  --border-color: #E5E7EB;
+
+  /* 状态色 */
+  --success: #10B981;            /* 成功/活跃 */
+  --warning: #F59E0B;            /* 警告/处理中 */
+  --error: #EF4444;              /* 错误 */
+  --info: #3B82F6;               /* 信息 */
+}
+```
+
+**深色主题**
+```css
+:root[data-theme="dark"] {
+  --primary-color: #6366F1;
+  --primary-hover: #4F46E5;
+
+  --bg-primary: #111827;
+  --bg-secondary: #1F2937;
+  --bg-chat: #374151;
+
+  --text-primary: #F9FAFB;
+  --text-secondary: #D1D5DB;
+  --text-muted: #9CA3AF;
+
+  --border-color: #374151;
+}
+```
+
+#### A.3.3 组件设计规范
+
+**按钮**
+```css
+/* 主要按钮 - 录音按钮 */
+.btn-primary {
+  width: 80px;
+  height: 80px;
+  border-radius: 50%;
+  background: var(--primary-color);
+  color: white;
+  font-size: 32px;
+  box-shadow: 0 4px 14px rgba(79, 70, 229, 0.4);
+  transition: all 0.3s ease;
+}
+
+.btn-primary:hover {
+  background: var(--primary-hover);
+  transform: scale(1.05);
+  box-shadow: 0 6px 20px rgba(79, 70, 229, 0.5);
+}
+
+.btn-primary:active {
+  transform: scale(0.95);
+}
+
+/* 录音中状态 */
+.btn-primary.recording {
+  background: var(--error);
+  animation: pulse 1.5s infinite;
+}
+
+@keyframes pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.7; }
+}
+```
+
+**对话气泡**
+```css
+/* 用户消息 */
+.message-user {
+  background: var(--primary-color);
+  color: white;
+  padding: 12px 16px;
+  border-radius: 18px 18px 4px 18px;
+  max-width: 70%;
+  margin-left: auto;
+}
+
+/* AI消息 */
+.message-ai {
+  background: var(--bg-chat);
+  color: var(--text-primary);
+  padding: 12px 16px;
+  border-radius: 18px 18px 18px 4px;
+  max-width: 70%;
+}
+```
+
+### A.4 完整实现
+
+详细的HTML、CSS、JavaScript完整实现代码（超过1500行）已包含在原FRONTEND.md文档中，包括：
+
+- ✅ 完整的index.html结构
+- ✅ 完整的styles.css样式（870行）
+- ✅ 完整的app.js实现（700行），包含：
+  - Config配置管理类
+  - VoiceAIClient WebSocket客户端类
+  - AudioRecorder音频录制类
+  - WaveformVisualizer波形可视化类
+  - VoiceAIApp主应用类
+- ✅ Vue 3组件化实现示例
+- ✅ AudioWorklet高级音频处理
+- ✅ 响应式设计
+- ✅ Docker部署方案
+- ✅ 浏览器兼容性说明
+
+### A.5 组件设计
+
+#### A.5.1 核心组件拆分
+
+```
+VoiceAIApp (主应用)
+├── Header (头部)
+│   ├── Logo
+│   ├── SettingsButton
+│   └── ThemeButton
+│
+├── ConversationArea (对话区)
+│   ├── WelcomeMessage
+│   └── MessageList
+│       ├── Message (user)
+│       └── Message (ai)
+│           └── PlayButton
+│
+├── ControlPanel (控制面板)
+│   ├── WaveformVisualizer
+│   ├── RecordButton
+│   ├── StatusIndicator
+│   └── HintText
+│
+└── SettingsModal (设置模态框)
+    ├── ServerConfig
+    ├── LanguageSelect
+    ├── VoiceSelect
+    └── AutoPlayToggle
+```
+
+### A.6 状态管理
+
+```javascript
+// 连接状态
+const ConnectionState = {
+  DISCONNECTED: 'disconnected',  // 未连接
+  CONNECTING: 'connecting',      // 连接中
+  CONNECTED: 'connected',        // 已连接
+  READY: 'ready',                // 就绪
+  ERROR: 'error'                 // 错误
+};
+
+// 录音状态
+const RecordingState = {
+  IDLE: 'idle',                  // 空闲
+  RECORDING: 'recording',        // 录音中
+  PROCESSING: 'processing',      // 处理中
+  PLAYING: 'playing'             // 播放中
+};
+```
+
+### A.7 音频处理
+
+#### A.7.1 AudioWorklet实现（现代浏览器）
+
+```javascript
+// audio-processor.js
+class AudioProcessor extends AudioWorkletProcessor {
+  constructor() {
+    super();
+    this.bufferSize = 4096;
+    this.buffer = new Float32Array(this.bufferSize);
+    this.bufferIndex = 0;
+  }
+
+  process(inputs, outputs, parameters) {
+    const input = inputs[0];
+    if (!input || !input[0]) return true;
+
+    const samples = input[0];
+
+    for (let i = 0; i < samples.length; i++) {
+      this.buffer[this.bufferIndex++] = samples[i];
+
+      if (this.bufferIndex >= this.bufferSize) {
+        // 转换为 PCM16
+        const pcm16 = new Int16Array(this.bufferSize);
+        for (let j = 0; j < this.bufferSize; j++) {
+          const s = Math.max(-1, Math.min(1, this.buffer[j]));
+          pcm16[j] = s < 0 ? s * 0x8000 : s * 0x7FFF;
+        }
+
+        // 发送到主线程
+        this.port.postMessage(pcm16.buffer, [pcm16.buffer]);
+
+        this.bufferIndex = 0;
+      }
+    }
+
+    return true;
+  }
+}
+
+registerProcessor('audio-processor', AudioProcessor);
+```
+
+### A.8 部署方案
+
+#### A.8.1 静态文件部署
+
+```bash
+# 目录结构
+dist/
+├── index.html
+├── styles.css
+├── app.js
+└── audio-processor.js
+
+# Nginx 配置
+server {
+    listen 80;
+    server_name voice-ai.example.com;
+
+    root /var/www/voice-ai;
+    index index.html;
+
+    location / {
+        try_files $uri $uri/ /index.html;
+    }
+
+    # 启用 gzip
+    gzip on;
+    gzip_types text/css application/javascript;
+
+    # 缓存静态资源
+    location ~* \.(css|js)$ {
+        expires 1d;
+        add_header Cache-Control "public, immutable";
+    }
+}
+```
+
+#### A.8.2 Docker 部署
+
+```dockerfile
+# Dockerfile
+FROM nginx:alpine
+
+COPY dist/ /usr/share/nginx/html/
+
+COPY nginx.conf /etc/nginx/conf.d/default.conf
+
+EXPOSE 80
+
+CMD ["nginx", "-g", "daemon off;"]
+```
+
+```bash
+# 构建和运行
+docker build -t voice-ai-frontend .
+docker run -d -p 80:80 voice-ai-frontend
+```
+
+### A.9 浏览器兼容性
+
+| 功能 | Chrome | Firefox | Safari | Edge |
+|------|--------|---------|--------|------|
+| WebSocket | ✅ 16+ | ✅ 11+ | ✅ 6+ | ✅ 12+ |
+| MediaStream | ✅ 53+ | ✅ 36+ | ✅ 11+ | ✅ 12+ |
+| AudioWorklet | ✅ 66+ | ✅ 76+ | ✅ 14.1+ | ✅ 79+ |
+| Web Audio API | ✅ 14+ | ✅ 25+ | ✅ 6+ | ✅ 12+ |
+
+### A.10 性能优化建议
+
+1. **减少重绘**：使用 CSS transform 代替 position
+2. **懒加载**：延迟加载非关键资源
+3. **防抖节流**：对频繁触发的事件进行优化
+4. **虚拟滚动**：长列表使用虚拟滚动
+5. **代码分割**：按需加载组件
+
+---
+
+## 附录B：VAD详细实现
+
+### B.1 VAD概述
+
+#### B.1.1 什么是VAD
+
+**VAD (Voice Activity Detection)** - 语音活动检测，用于区分音频中的语音和非语音（静音、噪音）。
+
+#### B.1.2 核心指标
+
+| 指标 | 说明 | 目标值 |
+|------|------|--------|
+| 准确率 | 正确识别语音/静音的比例 | >95% |
+| 延迟 | 检测延迟 | <50ms |
+| 误报率 | 将静音识别为语音 | <5% |
+| 漏报率 | 将语音识别为静音 | <2% |
+
+#### B.1.3 应用场景
+
+```
+┌─────────────┐
+│ 实时录音流  │
+└──────┬──────┘
+       │
+       ▼
+┌─────────────┐
+│  VAD检测    │  ←─ 识别语音开始/结束
+└──────┬──────┘
+       │
+       ├─→ 语音段 ─→ 发送给ASR
+       │
+       └─→ 静音段 ─→ 丢弃或缓冲
+```
+
+**作用**：
+1. **节省带宽**：只传输有语音的音频
+2. **降低成本**：减少ASR/LLM调用次数
+3. **提升体验**：准确判断用户说话的开始和结束
+4. **降低延迟**：及时触发ASR处理
+
+### B.2 技术方案
+
+#### B.2.1 方案对比
+
+| 方案 | 优点 | 缺点 | 适用场景 |
+|------|------|------|----------|
+| **WebRTC VAD** | 轻量、快速、低延迟 | 准确率一般、噪音敏感 | 实时场景、资源受限 |
+| **Silero VAD** | 准确率高、抗噪音强 | 需要GPU、延迟较高 | 准确性要求高 |
+| **能量检测** | 极简单、无依赖 | 准确率低、噪音敏感 | 简单场景、原型验证 |
+| **混合策略** | 平衡准确率和性能 | 实现复杂 | 生产环境推荐 |
+
+#### B.2.2 推荐方案
+
+```
+客户端（浏览器/移动端）
+    └─→ WebRTC VAD（快速预判）
+             │
+             ▼
+服务端
+    ├─→ Silero VAD（精确判断）
+    └─→ 能量检测（辅助判断）
+```
+
+### B.3 WebRTC VAD实现
+
+#### B.3.1 原理
+
+WebRTC VAD 基于GMM（高斯混合模型）和能量检测，分析音频的：
+- 频谱特征
+- 能量分布
+- 过零率
+
+#### B.3.2 Python实现
+
+**安装依赖**
+```bash
+pip install webrtcvad numpy
+```
+
+**基础实现**
+
+```python
+import webrtcvad
+import numpy as np
+from collections import deque
+
+class WebRTCVAD:
+    """WebRTC VAD 实现"""
+
+    def __init__(self,
+                 aggressiveness=2,      # 激进度 0-3，越高越严格
+                 sample_rate=16000,     # 采样率
+                 frame_duration=30):    # 帧长度（ms）：10, 20, 30
+        """
+        初始化VAD
+
+        Args:
+            aggressiveness: 0(最宽松) - 3(最严格)
+            sample_rate: 8000, 16000, 32000, 48000
+            frame_duration: 10, 20, 30 (毫秒)
+        """
+        self.vad = webrtcvad.Vad(aggressiveness)
+        self.sample_rate = sample_rate
+        self.frame_duration = frame_duration
+        self.frame_size = int(sample_rate * frame_duration / 1000)
+
+        # 状态追踪
+        self.is_speaking = False
+        self.speech_frames = 0
+        self.silence_frames = 0
+
+        # 配置参数
+        self.speech_threshold = 5      # 连续N帧有声音才判定为说话
+        self.silence_threshold = 20    # 连续N帧静音才判定为结束
+
+        # 缓冲区
+        self.buffer = deque(maxlen=50)  # 保留最近的帧
+
+    def process_frame(self, pcm_data: bytes) -> dict:
+        """
+        处理单帧音频
+
+        Args:
+            pcm_data: PCM16 格式的音频数据
+
+        Returns:
+            {
+                'is_speech': bool,      # 当前帧是否是语音
+                'speech_start': bool,   # 是否是语音开始
+                'speech_end': bool,     # 是否是语音结束
+                'confidence': float     # 置信度(近似)
+            }
+        """
+        # 检查帧长度
+        if len(pcm_data) != self.frame_size * 2:  # PCM16 = 2 bytes per sample
+            raise ValueError(f"Invalid frame size: {len(pcm_data)}")
+
+        # VAD判断
+        is_speech = self.vad.is_speech(pcm_data, self.sample_rate)
+
+        # 添加到缓冲区
+        self.buffer.append((pcm_data, is_speech))
+
+        # 状态转换逻辑
+        speech_start = False
+        speech_end = False
+
+        if is_speech:
+            self.speech_frames += 1
+            self.silence_frames = 0
+
+            # 检测语音开始
+            if not self.is_speaking and self.speech_frames >= self.speech_threshold:
+                self.is_speaking = True
+                speech_start = True
+
+        else:
+            self.silence_frames += 1
+            self.speech_frames = 0
+
+            # 检测语音结束
+            if self.is_speaking and self.silence_frames >= self.silence_threshold:
+                self.is_speaking = False
+                speech_end = True
+
+        # 计算置信度（基于最近帧的统计）
+        recent_speech_ratio = sum(1 for _, s in self.buffer if s) / len(self.buffer) if self.buffer else 0
+
+        return {
+            'is_speech': is_speech,
+            'speech_start': speech_start,
+            'speech_end': speech_end,
+            'confidence': recent_speech_ratio if is_speech else (1 - recent_speech_ratio),
+            'speaking': self.is_speaking
+        }
+
+    def get_speech_buffer(self) -> bytes:
+        """获取语音缓冲区"""
+        return b''.join(data for data, is_speech in self.buffer if is_speech)
+
+    def reset(self):
+        """重置状态"""
+        self.is_speaking = False
+        self.speech_frames = 0
+        self.silence_frames = 0
+        self.buffer.clear()
+```
+
+**使用示例**
+```python
+# 初始化VAD
+vad = WebRTCVAD(aggressiveness=2, sample_rate=16000, frame_duration=30)
+
+# 模拟实时音频流
+audio_buffer = []
+
+while True:
+    # 读取音频帧 (30ms @ 16kHz = 960 samples = 1920 bytes)
+    pcm_frame = read_audio_frame()  # 你的音频采集函数
+
+    # VAD处理
+    result = vad.process_frame(pcm_frame)
+
+    if result['speech_start']:
+        print("🎤 用户开始说话")
+        audio_buffer = []
+
+    if result['speaking']:
+        # 正在说话，累积音频
+        audio_buffer.append(pcm_frame)
+
+    if result['speech_end']:
+        print("🔇 用户停止说话")
+        # 发送到ASR
+        complete_audio = b''.join(audio_buffer)
+        send_to_asr(complete_audio)
+        audio_buffer = []
+```
+
+#### B.3.3 JavaScript实现（浏览器端）
+
+```javascript
+// 需要使用 wasm 版本的 WebRTC VAD
+// npm install @ricky0123/vad-web
+
+class BrowserVAD {
+  constructor(options = {}) {
+    this.aggressiveness = options.aggressiveness || 2;
+    this.sampleRate = options.sampleRate || 16000;
+    this.frameDuration = options.frameDuration || 30;
+    this.frameSize = (this.sampleRate * this.frameDuration) / 1000;
+
+    this.isSpeaking = false;
+    this.speechFrames = 0;
+    this.silenceFrames = 0;
+    this.speechThreshold = 5;
+    this.silenceThreshold = 20;
+    this.buffer = [];
+    this.maxBufferLength = 50;
+  }
+
+  async init() {
+    // 加载 VAD 模型
+    const { MicVAD } = await import('@ricky0123/vad-web');
+
+    this.vad = await MicVAD.new({
+      onSpeechStart: () => {
+        this.onSpeechStart && this.onSpeechStart();
+      },
+      onSpeechEnd: (audio) => {
+        this.onSpeechEnd && this.onSpeechEnd(audio);
+      },
+      onVADMisfire: () => {
+        console.log('VAD misfire');
+      },
+    });
+  }
+
+  start() {
+    this.vad.start();
+  }
+
+  stop() {
+    this.vad.pause();
+  }
+
+  // 手动处理单帧（如果不使用 MicVAD）
+  processFrame(pcmData) {
+    // 简化的能量检测实现
+    const energy = this.calculateEnergy(pcmData);
+    const threshold = 0.01;
+    const isSpeech = energy > threshold;
+
+    let speechStart = false;
+    let speechEnd = false;
+
+    if (isSpeech) {
+      this.speechFrames++;
+      this.silenceFrames = 0;
+
+      if (!this.isSpeaking && this.speechFrames >= this.speechThreshold) {
+        this.isSpeaking = true;
+        speechStart = true;
+      }
+    } else {
+      this.silenceFrames++;
+      this.speechFrames = 0;
+
+      if (this.isSpeaking && this.silenceFrames >= this.silenceThreshold) {
+        this.isSpeaking = false;
+        speechEnd = true;
+      }
+    }
+
+    // 添加到缓冲区
+    this.buffer.push({ data: pcmData, isSpeech });
+    if (this.buffer.length > this.maxBufferLength) {
+      this.buffer.shift();
+    }
+
+    return {
+      isSpeech,
+      speechStart,
+      speechEnd,
+      speaking: this.isSpeaking,
+      energy,
+    };
+  }
+
+  calculateEnergy(pcmData) {
+    let sum = 0;
+    for (let i = 0; i < pcmData.length; i++) {
+      sum += pcmData[i] * pcmData[i];
+    }
+    return Math.sqrt(sum / pcmData.length);
+  }
+
+  getSpeechBuffer() {
+    return this.buffer
+      .filter(frame => frame.isSpeech)
+      .map(frame => frame.data);
+  }
+
+  reset() {
+    this.isSpeaking = false;
+    this.speechFrames = 0;
+    this.silenceFrames = 0;
+    this.buffer = [];
+  }
+}
+
+// 使用示例
+async function startVAD() {
+  const vad = new BrowserVAD({ aggressiveness: 2 });
+
+  vad.onSpeechStart = () => {
+    console.log('🎤 Speech started');
+    audioBuffer = [];
+  };
+
+  vad.onSpeechEnd = (audio) => {
+    console.log('🔇 Speech ended');
+    sendToServer(audio);
+  };
+
+  await vad.init();
+  vad.start();
+}
+```
+
+### B.4 Silero VAD实现
+
+#### B.4.1 原理
+
+Silero VAD 是基于深度学习的VAD模型，使用ONNX Runtime运行，准确率更高。
+
+#### B.4.2 Python实现
+
+**安装依赖**
+```bash
+pip install torch torchaudio onnxruntime
+```
+
+**实现代码**
+
+```python
+import torch
+import torchaudio
+import numpy as np
+from typing import Tuple
+
+class SileroVAD:
+    """Silero VAD - 高精度语音检测"""
+
+    def __init__(self,
+                 threshold=0.5,         # 检测阈值
+                 sample_rate=16000,
+                 min_speech_duration=0.25,   # 最小语音时长(秒)
+                 min_silence_duration=0.5):  # 最小静音时长(秒)
+        """初始化 Silero VAD"""
+
+        # 加载模型
+        self.model, utils = torch.hub.load(
+            repo_or_dir='snakers4/silero-vad',
+            model='silero_vad',
+            force_reload=False
+        )
+
+        self.get_speech_timestamps = utils[0]
+        self.sample_rate = sample_rate
+        self.threshold = threshold
+        self.min_speech_duration = min_speech_duration
+        self.min_silence_duration = min_silence_duration
+
+        # 状态
+        self.reset()
+
+    def reset(self):
+        """重置模型状态"""
+        self.model.reset_states()
+        self.is_speaking = False
+        self.speech_start_frame = None
+
+    def process_chunk(self, audio: np.ndarray) -> Tuple[bool, float]:
+        """
+        处理音频块
+
+        Args:
+            audio: numpy数组，shape=(samples,)，float32格式，范围[-1, 1]
+
+        Returns:
+            (is_speech, confidence)
+        """
+        # 转换为tensor
+        if isinstance(audio, np.ndarray):
+            audio = torch.from_numpy(audio).float()
+
+        # 确保是1D tensor
+        if len(audio.shape) > 1:
+            audio = audio.squeeze()
+
+        # VAD推理
+        with torch.no_grad():
+            speech_prob = self.model(audio, self.sample_rate).item()
+
+        is_speech = speech_prob > self.threshold
+
+        return is_speech, speech_prob
+
+    def detect_speech_segments(self, audio: np.ndarray) -> list:
+        """
+        检测完整音频中的语音段
+
+        Args:
+            audio: 完整音频数据
+
+        Returns:
+            [{'start': 秒, 'end': 秒, 'confidence': 置信度}, ...]
+        """
+        if isinstance(audio, np.ndarray):
+            audio = torch.from_numpy(audio).float()
+
+        # 获取语音时间戳
+        speech_timestamps = self.get_speech_timestamps(
+            audio,
+            self.model,
+            sampling_rate=self.sample_rate,
+            threshold=self.threshold,
+            min_speech_duration_ms=int(self.min_speech_duration * 1000),
+            min_silence_duration_ms=int(self.min_silence_duration * 1000)
+        )
+
+        # 转换为秒
+        segments = []
+        for ts in speech_timestamps:
+            segments.append({
+                'start': ts['start'] / self.sample_rate,
+                'end': ts['end'] / self.sample_rate,
+                'confidence': 0.95  # Silero不直接提供置信度
+            })
+
+        return segments
+
+
+class StreamingSileroVAD:
+    """流式Silero VAD处理器"""
+
+    def __init__(self,
+                 threshold=0.5,
+                 sample_rate=16000,
+                 window_size=512):    # 处理窗口大小（样本数）
+
+        self.vad = SileroVAD(threshold=threshold, sample_rate=sample_rate)
+        self.sample_rate = sample_rate
+        self.window_size = window_size
+
+        # 状态追踪
+        self.is_speaking = False
+        self.speech_buffer = []
+        self.silence_counter = 0
+        self.silence_threshold = 30  # 连续30个窗口静音判定结束
+
+    def process_frame(self, pcm_data: bytes) -> dict:
+        """
+        处理PCM音频帧
+
+        Args:
+            pcm_data: PCM16格式音频
+
+        Returns:
+            VAD结果字典
+        """
+        # PCM16 -> numpy array
+        audio = np.frombuffer(pcm_data, dtype=np.int16).astype(np.float32) / 32768.0
+
+        # 处理
+        is_speech, confidence = self.vad.process_chunk(audio)
+
+        speech_start = False
+        speech_end = False
+
+        if is_speech:
+            self.silence_counter = 0
+
+            if not self.is_speaking:
+                self.is_speaking = True
+                speech_start = True
+                self.speech_buffer = []
+
+            self.speech_buffer.append(pcm_data)
+
+        else:
+            self.silence_counter += 1
+
+            if self.is_speaking:
+                # 仍在语音段内，但当前是静音
+                self.speech_buffer.append(pcm_data)
+
+                # 检查是否结束
+                if self.silence_counter >= self.silence_threshold:
+                    self.is_speaking = False
+                    speech_end = True
+
+        return {
+            'is_speech': is_speech,
+            'speech_start': speech_start,
+            'speech_end': speech_end,
+            'confidence': confidence,
+            'speaking': self.is_speaking,
+            'speech_duration': len(self.speech_buffer) * len(pcm_data) / (self.sample_rate * 2)
+        }
+
+    def get_speech_audio(self) -> bytes:
+        """获取累积的语音数据"""
+        return b''.join(self.speech_buffer)
+
+    def reset(self):
+        """重置"""
+        self.vad.reset()
+        self.is_speaking = False
+        self.speech_buffer = []
+        self.silence_counter = 0
+
+
+# 使用示例
+def example_silero():
+    vad = StreamingSileroVAD(threshold=0.5)
+
+    while True:
+        # 读取音频帧
+        pcm_frame = read_audio_frame()  # 你的音频源
+
+        result = vad.process_frame(pcm_frame)
+
+        if result['speech_start']:
+            print(f"🎤 Speech started (confidence: {result['confidence']:.2f})")
+
+        if result['speech_end']:
+            print(f"🔇 Speech ended (duration: {result['speech_duration']:.2f}s)")
+            audio = vad.get_speech_audio()
+            send_to_asr(audio)
+            vad.reset()
+```
+
+### B.5 能量检测VAD
+
+#### B.5.1 原理
+
+最简单的VAD实现，基于音频能量（音量）判断。
+
+#### B.5.2 实现
+
+```python
+import numpy as np
+from collections import deque
+
+class EnergyVAD:
+    """基于能量的简单VAD"""
+
+    def __init__(self,
+                 energy_threshold=0.01,      # 能量阈值
+                 sample_rate=16000,
+                 frame_duration=30,
+                 speech_frames_threshold=5,
+                 silence_frames_threshold=20):
+
+        self.energy_threshold = energy_threshold
+        self.sample_rate = sample_rate
+        self.frame_duration = frame_duration
+        self.speech_frames_threshold = speech_frames_threshold
+        self.silence_frames_threshold = silence_frames_threshold
+
+        # 自适应阈值
+        self.energy_history = deque(maxlen=100)
+        self.adaptive_threshold = energy_threshold
+
+        # 状态
+        self.is_speaking = False
+        self.speech_frames = 0
+        self.silence_frames = 0
+
+    def calculate_energy(self, pcm_data: bytes) -> float:
+        """计算音频能量"""
+        # PCM16 -> float32
+        audio = np.frombuffer(pcm_data, dtype=np.int16).astype(np.float32) / 32768.0
+
+        # RMS能量
+        energy = np.sqrt(np.mean(audio ** 2))
+
+        return energy
+
+    def update_adaptive_threshold(self, energy: float):
+        """更新自适应阈值"""
+        self.energy_history.append(energy)
+
+        if len(self.energy_history) >= 50:
+            # 使用历史数据的中位数 + 标准差
+            median = np.median(self.energy_history)
+            std = np.std(self.energy_history)
+            self.adaptive_threshold = median + 1.5 * std
+
+    def process_frame(self, pcm_data: bytes) -> dict:
+        """处理音频帧"""
+        energy = self.calculate_energy(pcm_data)
+        self.update_adaptive_threshold(energy)
+
+        # 使用自适应阈值
+        is_speech = energy > self.adaptive_threshold
+
+        speech_start = False
+        speech_end = False
+
+        if is_speech:
+            self.speech_frames += 1
+            self.silence_frames = 0
+
+            if not self.is_speaking and self.speech_frames >= self.speech_frames_threshold:
+                self.is_speaking = True
+                speech_start = True
+        else:
+            self.silence_frames += 1
+            self.speech_frames = 0
+
+            if self.is_speaking and self.silence_frames >= self.silence_frames_threshold:
+                self.is_speaking = False
+                speech_end = True
+
+        return {
+            'is_speech': is_speech,
+            'speech_start': speech_start,
+            'speech_end': speech_end,
+            'energy': energy,
+            'threshold': self.adaptive_threshold,
+            'speaking': self.is_speaking
+        }
+```
+
+### B.6 混合策略
+
+#### B.6.1 多级VAD系统
+
+```python
+class HybridVAD:
+    """混合VAD策略 - 结合多种方法"""
+
+    def __init__(self):
+        # 第一级：快速能量检测（粗筛）
+        self.energy_vad = EnergyVAD(energy_threshold=0.005)
+
+        # 第二级：WebRTC VAD（平衡）
+        self.webrtc_vad = WebRTCVAD(aggressiveness=2)
+
+        # 第三级：Silero VAD（精确，可选）
+        self.silero_vad = None  # 按需加载
+        self.use_silero = False
+
+        # 投票机制
+        self.vote_window = deque(maxlen=5)
+
+    def process_frame(self, pcm_data: bytes) -> dict:
+        """多级处理"""
+        results = []
+
+        # Level 1: 能量检测（始终执行，最快）
+        energy_result = self.energy_vad.process_frame(pcm_data)
+        results.append({
+            'method': 'energy',
+            'is_speech': energy_result['is_speech'],
+            'weight': 0.3,
+            'confidence': energy_result['energy'] / energy_result['threshold']
+        })
+
+        # Level 2: WebRTC VAD（如果能量检测通过）
+        if energy_result['energy'] > 0.002:  # 低阈值
+            webrtc_result = self.webrtc_vad.process_frame(pcm_data)
+            results.append({
+                'method': 'webrtc',
+                'is_speech': webrtc_result['is_speech'],
+                'weight': 0.5,
+                'confidence': webrtc_result['confidence']
+            })
+
+        # Level 3: Silero VAD（关键时刻或高置信度要求时）
+        if self.use_silero and energy_result['is_speech']:
+            if self.silero_vad is None:
+                self.silero_vad = StreamingSileroVAD()
+
+            silero_result = self.silero_vad.process_frame(pcm_data)
+            results.append({
+                'method': 'silero',
+                'is_speech': silero_result['is_speech'],
+                'weight': 0.7,
+                'confidence': silero_result['confidence']
+            })
+
+        # 加权投票
+        total_weight = sum(r['weight'] for r in results)
+        speech_score = sum(
+            r['weight'] * (1 if r['is_speech'] else 0)
+            for r in results
+        ) / total_weight
+
+        final_is_speech = speech_score > 0.5
+
+        # 添加到投票窗口
+        self.vote_window.append(final_is_speech)
+
+        # 平滑决策（多数投票）
+        smoothed_is_speech = sum(self.vote_window) > len(self.vote_window) / 2
+
+        return {
+            'is_speech': smoothed_is_speech,
+            'confidence': speech_score,
+            'details': results,
+            'speech_start': energy_result.get('speech_start', False),
+            'speech_end': energy_result.get('speech_end', False)
+        }
+```
+
+### B.7 性能优化
+
+#### B.7.1 帧大小优化
+
+```python
+# 不同场景的推荐配置
+CONFIGS = {
+    'low_latency': {
+        'frame_duration': 10,  # 10ms
+        'speech_threshold': 3,
+        'silence_threshold': 10
+    },
+    'balanced': {
+        'frame_duration': 30,  # 30ms
+        'speech_threshold': 5,
+        'silence_threshold': 20
+    },
+    'high_accuracy': {
+        'frame_duration': 30,
+        'speech_threshold': 8,
+        'silence_threshold': 30
+    }
+}
+```
+
+#### B.7.2 多线程处理
+
+```python
+import threading
+import queue
+
+class AsyncVAD:
+    """异步VAD处理器"""
+
+    def __init__(self):
+        self.vad = WebRTCVAD()
+        self.input_queue = queue.Queue(maxsize=100)
+        self.output_queue = queue.Queue()
+        self.running = False
+        self.thread = None
+
+    def start(self):
+        """启动处理线程"""
+        self.running = True
+        self.thread = threading.Thread(target=self._process_loop)
+        self.thread.start()
+
+    def stop(self):
+        """停止处理"""
+        self.running = False
+        self.input_queue.put(None)
+        if self.thread:
+            self.thread.join()
+
+    def add_audio(self, pcm_data: bytes):
+        """添加音频到队列"""
+        try:
+            self.input_queue.put(pcm_data, block=False)
+        except queue.Full:
+            # 队列满，丢弃旧数据
+            try:
+                self.input_queue.get_nowait()
+                self.input_queue.put(pcm_data)
+            except:
+                pass
+
+    def get_result(self, timeout=0.1):
+        """获取处理结果"""
+        try:
+            return self.output_queue.get(timeout=timeout)
+        except queue.Empty:
+            return None
+
+    def _process_loop(self):
+        """处理循环"""
+        while self.running:
+            try:
+                pcm_data = self.input_queue.get(timeout=0.1)
+                if pcm_data is None:
+                    break
+
+                result = self.vad.process_frame(pcm_data)
+                self.output_queue.put(result)
+
+            except queue.Empty:
+                continue
+```
+
+### B.8 实际应用
+
+#### B.8.1 集成到WebSocket服务
+
+```python
+import asyncio
+import websockets
+import json
+
+class VADWebSocketServer:
+    """带VAD的WebSocket服务"""
+
+    def __init__(self):
+        self.vad = WebRTCVAD(aggressiveness=2)
+        self.clients = {}
+
+    async def handle_client(self, websocket, path):
+        """处理客户端连接"""
+        client_id = id(websocket)
+        self.clients[client_id] = {
+            'ws': websocket,
+            'vad': WebRTCVAD(aggressiveness=2),
+            'audio_buffer': []
+        }
+
+        try:
+            async for message in websocket:
+                await self.handle_message(client_id, message)
+        finally:
+            del self.clients[client_id]
+
+    async def handle_message(self, client_id, message):
+        """处理消息"""
+        client = self.clients[client_id]
+
+        if isinstance(message, bytes):
+            # 二进制音频数据
+            await self.handle_audio(client, message)
+        else:
+            # JSON消息
+            data = json.loads(message)
+            if data['type'] == 'init':
+                await client['ws'].send(json.dumps({
+                    'type': 'ready',
+                    'data': {'vad_enabled': True}
+                }))
+
+    async def handle_audio(self, client, pcm_data):
+        """处理音频"""
+        vad = client['vad']
+        result = vad.process_frame(pcm_data)
+
+        if result['speech_start']:
+            # 通知开始
+            await client['ws'].send(json.dumps({
+                'type': 'speech_start',
+                'timestamp': time.time()
+            }))
+            client['audio_buffer'] = []
+
+        if result['speaking']:
+            # 累积音频
+            client['audio_buffer'].append(pcm_data)
+
+        if result['speech_end']:
+            # 发送完整音频到ASR
+            complete_audio = b''.join(client['audio_buffer'])
+
+            # 调用ASR
+            text = await asr_service.transcribe(complete_audio)
+
+            # 返回结果
+            await client['ws'].send(json.dumps({
+                'type': 'text',
+                'data': text
+            }))
+
+            client['audio_buffer'] = []
+
+    def run(self, host='0.0.0.0', port=8080):
+        """运行服务器"""
+        start_server = websockets.serve(self.handle_client, host, port)
+        asyncio.get_event_loop().run_until_complete(start_server)
+        asyncio.get_event_loop().run_forever()
+
+
+# 启动服务
+if __name__ == '__main__':
+    server = VADWebSocketServer()
+    server.run()
+```
+
+### B.9 其他VAD方案
+
+原VAD_IMPLEMENTATION.md文档还包含以下13种VAD实现方案的详细代码和说明（共约9个完整方案，超过900行代码）：
+
+1. **PyAnnote Audio VAD** - 基于深度学习，专注于说话人识别
+2. **Nvidia NeMo VAD** - 企业级VAD，支持GPU加速
+3. **SpeechBrain VAD** - 开源语音工具包
+4. **Kaldi VAD** - 传统语音识别框架
+5. **Azure Speech SDK VAD** - 微软云服务
+6. **ONNX Runtime VAD** - 跨平台高性能
+7. **Porcupine Wake Word + VAD** - 唤醒词检测组合
+8. **频谱分析VAD** - 基于频谱特征
+9. **OpenVINO VAD** - Intel优化
+10. **自定义LSTM VAD** - 轻量级神经网络
+
+### B.10 VAD方案全面对比
+
+#### B.10.1 性能对比表
+
+| VAD方案 | 准确率 | 延迟 | CPU占用 | 内存占用 | 部署难度 | 成本 |
+|---------|--------|------|---------|----------|----------|------|
+| **WebRTC VAD** | ⭐⭐⭐ | ⭐⭐⭐⭐⭐ | ⭐⭐⭐⭐⭐ | ⭐⭐⭐⭐⭐ | ⭐⭐⭐⭐⭐ | 免费 |
+| **Silero VAD** | ⭐⭐⭐⭐⭐ | ⭐⭐⭐⭐ | ⭐⭐⭐ | ⭐⭐⭐ | ⭐⭐⭐⭐ | 免费 |
+| **PyAnnote** | ⭐⭐⭐⭐⭐ | ⭐⭐⭐ | ⭐⭐ | ⭐⭐ | ⭐⭐⭐ | 免费 |
+| **NeMo VAD** | ⭐⭐⭐⭐ | ⭐⭐⭐ | ⭐⭐⭐ | ⭐⭐⭐ | ⭐⭐⭐ | 免费 |
+| **能量检测** | ⭐⭐ | ⭐⭐⭐⭐⭐ | ⭐⭐⭐⭐⭐ | ⭐⭐⭐⭐⭐ | ⭐⭐⭐⭐⭐ | 免费 |
+| **Azure VAD** | ⭐⭐⭐⭐⭐ | ⭐⭐⭐⭐ | N/A | N/A | ⭐⭐⭐⭐⭐ | 付费 |
+| **频谱分析** | ⭐⭐⭐ | ⭐⭐⭐⭐ | ⭐⭐⭐⭐ | ⭐⭐⭐⭐ | ⭐⭐⭐⭐ | 免费 |
+| **自定义LSTM** | ⭐⭐⭐⭐ | ⭐⭐⭐ | ⭐⭐⭐ | ⭐⭐⭐⭐ | ⭐⭐ | 免费 |
+
+#### B.10.2 场景推荐
+
+```python
+# 根据场景选择VAD
+VAD_RECOMMENDATIONS = {
+    # 实时对话场景
+    'realtime_conversation': {
+        'primary': 'WebRTC VAD',
+        'fallback': 'Energy Detection',
+        'reason': '低延迟、轻量级'
+    },
+
+    # 语音转文字（高精度）
+    'transcription': {
+        'primary': 'Silero VAD',
+        'fallback': 'PyAnnote',
+        'reason': '高准确率、抗噪音'
+    },
+
+    # 移动端应用
+    'mobile': {
+        'primary': 'WebRTC VAD',
+        'fallback': 'ONNX Runtime VAD',
+        'reason': '省电、轻量'
+    },
+
+    # 浏览器应用
+    'web': {
+        'primary': '@ricky0123/vad-web',
+        'fallback': 'Energy Detection',
+        'reason': 'WASM支持、无服务端依赖'
+    },
+
+    # 云服务
+    'cloud': {
+        'primary': 'Azure/AWS VAD',
+        'fallback': 'Silero VAD',
+        'reason': '高可用、免维护'
+    },
+
+    # 智能音箱
+    'smart_speaker': {
+        'primary': 'Wake Word + WebRTC VAD',
+        'fallback': 'Silero VAD',
+        'reason': '唤醒词 + 连续检测'
+    },
+
+    # 会议录音
+    'meeting': {
+        'primary': 'PyAnnote',
+        'fallback': 'Silero VAD',
+        'reason': '说话人分离、高准确率'
+    },
+
+    # 嵌入式设备
+    'embedded': {
+        'primary': 'WebRTC VAD',
+        'fallback': 'Energy Detection',
+        'reason': '资源受限、实时性强'
+    }
+}
+```
+
+### B.11 总结
+
+**推荐配置**
+
+| 场景 | 推荐方案 | 配置 |
+|------|----------|------|
+| **浏览器客户端** | 能量检测 + WebRTC VAD (WASM) | aggressiveness=2 |
+| **移动端客户端** | WebRTC VAD | aggressiveness=2 |
+| **服务端（实时）** | WebRTC VAD | aggressiveness=1-2 |
+| **服务端（高精度）** | Silero VAD | threshold=0.5 |
+| **生产环境** | 混合策略 | 多级VAD |
+
+**关键参数调优**
+
+```python
+# 低延迟场景
+vad = WebRTCVAD(
+    aggressiveness=1,        # 宽松，减少误判
+    speech_threshold=3,      # 快速响应
+    silence_threshold=15     # 快速结束
+)
+
+# 高准确率场景
+vad = SileroVAD(
+    threshold=0.6,           # 严格阈值
+    min_speech_duration=0.3, # 过滤短音
+    min_silence_duration=0.5 # 确保完整
+)
+```
