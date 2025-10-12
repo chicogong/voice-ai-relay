@@ -818,7 +818,679 @@ tts:
 ```
 
 ---
+
+### 4.6 语义分句模块（Semantic Sentence Segmentation）
+
+#### 4.6.1 模块概述
+
+**作用**：将LLM流式输出的文本智能切分为语义完整的句子，用于：
+1. **句子级TTS**：逐句合成，降低延迟
+2. **断点控制**：在合适的位置暂停/打断
+3. **显示优化**：按句子渐进显示，体验更好
+
+**核心问题**：
+- 中文标点不规范（如缺少句号）
+- 口语化表达（如"嗯"、"呃"等填充词）
+- 长句子需要智能切分
+
 ---
+
+#### 4.6.2 分句策略
+
+**策略1：标点符号分句（基础）**
+
+```python
+class PunctuationSegmenter:
+    """基于标点符号的分句器"""
+
+    # 句子结束标点
+    SENTENCE_END = {'。', '！', '？', '...', '；'}
+
+    # 可选结束标点（需要上下文判断）
+    OPTIONAL_END = {'，', '\n', '、'}
+
+    def segment(self, text: str) -> list[str]:
+        """
+        分句
+
+        输入: "今天天气不错。适合出门。"
+        输出: ["今天天气不错。", "适合出门。"]
+        """
+        sentences = []
+        buffer = ""
+
+        for char in text:
+            buffer += char
+            if char in self.SENTENCE_END:
+                sentences.append(buffer.strip())
+                buffer = ""
+
+        # 剩余内容
+        if buffer.strip():
+            sentences.append(buffer.strip())
+
+        return sentences
+```
+
+**策略2：语义分句（进阶）**
+
+```python
+class SemanticSegmenter:
+    """基于语义的智能分句器"""
+
+    def __init__(self):
+        # 连接词（不应该断句）
+        self.conjunctions = {'但是', '然而', '因此', '所以', '而且', '并且'}
+
+        # 最小句子长度（字数）
+        self.min_length = 5
+
+        # 最大句子长度（字数）
+        self.max_length = 50
+
+    def segment(self, text: str) -> list[str]:
+        """
+        智能分句
+
+        处理规则：
+        1. 遇到句号/问号/感叹号 → 强制断句
+        2. 逗号 + 句子长度>20字 → 断句
+        3. 换行符 → 断句
+        4. 连接词前后不断句
+        5. 句子<5字 → 与下一句合并
+        6. 句子>50字 → 在逗号处强制断句
+        """
+        sentences = []
+        buffer = ""
+
+        for i, char in enumerate(text):
+            buffer += char
+
+            # 1. 强制断句标点
+            if char in {'。', '！', '？'}:
+                if len(buffer) >= self.min_length:
+                    sentences.append(buffer.strip())
+                    buffer = ""
+
+            # 2. 逗号断句（需满足条件）
+            elif char == '，':
+                # 检查后续是否有连接词
+                next_word = text[i+1:i+3] if i+2 < len(text) else ""
+                if next_word not in self.conjunctions:
+                    # 句子足够长，断句
+                    if len(buffer) >= 20:
+                        sentences.append(buffer.strip())
+                        buffer = ""
+
+            # 3. 换行断句
+            elif char == '\n':
+                if len(buffer.strip()) >= self.min_length:
+                    sentences.append(buffer.strip())
+                    buffer = ""
+
+            # 4. 超长强制断句
+            elif len(buffer) >= self.max_length:
+                # 在最近的逗号处断句
+                last_comma = buffer.rfind('，')
+                if last_comma > 0:
+                    sentences.append(buffer[:last_comma+1].strip())
+                    buffer = buffer[last_comma+1:]
+
+        # 处理剩余
+        if buffer.strip() and len(buffer) >= self.min_length:
+            sentences.append(buffer.strip())
+
+        return sentences
+```
+
+**策略3：流式分句（实时）**
+
+```python
+class StreamSegmenter:
+    """流式分句器，适配LLM流式输出"""
+
+    def __init__(self):
+        self.buffer = ""
+        self.segmenter = SemanticSegmenter()
+
+    async def add_chunk(self, chunk: str) -> list[str]:
+        """
+        添加文本块，返回完整句子
+
+        示例：
+            add_chunk("今天")      → []
+            add_chunk("天气")      → []
+            add_chunk("不错。")    → ["今天天气不错。"]
+            add_chunk("适合")      → []
+            add_chunk("出门。")    → ["适合出门。"]
+        """
+        self.buffer += chunk
+
+        # 检查是否有完整句子
+        sentences = []
+
+        # 查找最后一个句子结束标点
+        last_end = max(
+            self.buffer.rfind('。'),
+            self.buffer.rfind('！'),
+            self.buffer.rfind('？')
+        )
+
+        if last_end >= 0:
+            # 提取完整句子
+            complete_text = self.buffer[:last_end+1]
+            self.buffer = self.buffer[last_end+1:]
+
+            # 分句
+            sentences = self.segmenter.segment(complete_text)
+
+        return sentences
+
+    def flush(self) -> list[str]:
+        """
+        冲刷缓冲区，返回所有剩余句子
+        （在LLM输出完成时调用）
+        """
+        if self.buffer.strip():
+            sentences = self.segmenter.segment(self.buffer)
+            self.buffer = ""
+            return sentences
+        return []
+```
+
+---
+
+#### 4.6.3 使用示例
+
+```python
+# 示例：与LLM + TTS集成
+async def stream_llm_with_sentence_tts(prompt: str):
+    """LLM流式输出 + 语义分句 + 句子级TTS"""
+
+    segmenter = StreamSegmenter()
+
+    # LLM流式输出
+    async for chunk in llm.stream_generate(prompt):
+        # 添加到分句器
+        sentences = await segmenter.add_chunk(chunk)
+
+        # 对每个完整句子进行TTS
+        for sentence in sentences:
+            print(f"📝 完整句子: {sentence}")
+
+            # TTS合成
+            audio = await tts.synthesize(sentence)
+
+            # 发送给客户端
+            await websocket.send_json({
+                "type": "voice",
+                "data": base64.b64encode(audio).decode(),
+                "text": sentence
+            })
+
+    # 处理最后剩余的内容
+    remaining = segmenter.flush()
+    for sentence in remaining:
+        audio = await tts.synthesize(sentence)
+        await websocket.send_json({
+            "type": "voice",
+            "data": base64.b64encode(audio).decode(),
+            "text": sentence
+        })
+```
+
+---
+
+#### 4.6.4 配置参数
+
+```yaml
+semantic_segmentation:
+  enabled: true
+  strategy: semantic        # punctuation / semantic / ml
+
+  # 语义分句参数
+  min_sentence_length: 5    # 最小句子长度（字）
+  max_sentence_length: 50   # 最大句子长度（字）
+  auto_break_at: 20         # 逗号处自动断句的长度阈值
+
+  # 连接词（不断句）
+  conjunctions:
+    - 但是
+    - 然而
+    - 因此
+    - 所以
+    - 而且
+```
+
+---
+
+### 4.7 意图识别模块（Intent Recognition）
+
+#### 4.7.1 模块概述
+
+**作用**：识别用户语音输入的意图，用于：
+1. **路由分发**：将不同意图分发到不同处理器
+2. **快速响应**：高频意图直接返回，无需调用LLM
+3. **业务扩展**：触发特定业务逻辑（查询、订单、控制等）
+4. **上下文理解**：理解多轮对话意图
+
+**识别维度**：
+- **意图类型**：问答/指令/闲聊/查询/控制
+- **领域分类**：天气/时间/音乐/导航/购物...
+- **情感倾向**：正面/负面/中性
+- **紧急程度**：普通/重要/紧急
+
+---
+
+#### 4.7.2 意图分类体系
+
+```python
+from enum import Enum
+
+class IntentType(Enum):
+    """意图类型"""
+    QUESTION = "question"        # 问答：今天天气怎么样
+    COMMAND = "command"          # 指令：打开音乐
+    CHITCHAT = "chitchat"        # 闲聊：你好/谢谢
+    QUERY = "query"              # 查询：我的订单
+    CONTROL = "control"          # 控制：音量调大
+    UNKNOWN = "unknown"          # 未知
+
+class IntentDomain(Enum):
+    """意图领域"""
+    WEATHER = "weather"          # 天气
+    TIME = "time"                # 时间日期
+    MUSIC = "music"              # 音乐
+    NAVIGATION = "navigation"    # 导航
+    SHOPPING = "shopping"        # 购物
+    SMART_HOME = "smart_home"    # 智能家居
+    GENERAL = "general"          # 通用
+
+class Intent:
+    """意图对象"""
+    def __init__(self):
+        self.type: IntentType = None         # 意图类型
+        self.domain: IntentDomain = None     # 意图领域
+        self.confidence: float = 0.0         # 置信度(0-1)
+        self.entities: dict = {}             # 实体（时间、地点等）
+        self.emotion: str = "neutral"        # 情感
+```
+
+---
+
+#### 4.7.3 识别策略
+
+**策略1：规则匹配（快速）**
+
+```python
+class RuleBasedIntentRecognizer:
+    """基于规则的意图识别器"""
+
+    def __init__(self):
+        # 意图规则库
+        self.rules = {
+            # 天气查询
+            IntentDomain.WEATHER: {
+                'keywords': ['天气', '气温', '下雨', '晴天', '温度'],
+                'patterns': [
+                    r'.*天气.*',
+                    r'.*会.*下雨.*',
+                    r'.*温度.*多少.*'
+                ]
+            },
+
+            # 时间查询
+            IntentDomain.TIME: {
+                'keywords': ['几点', '时间', '现在', '今天', '日期'],
+                'patterns': [
+                    r'现在几点.*',
+                    r'今天.*号.*',
+                    r'.*星期几.*'
+                ]
+            },
+
+            # 音乐控制
+            IntentDomain.MUSIC: {
+                'keywords': ['音乐', '歌曲', '播放', '暂停', '下一首'],
+                'patterns': [
+                    r'播放.*',
+                    r'.*音乐.*',
+                    r'暂停.*'
+                ]
+            },
+
+            # 闲聊
+            IntentType.CHITCHAT: {
+                'keywords': ['你好', '谢谢', '再见', '名字'],
+                'patterns': [
+                    r'你好.*',
+                    r'.*名字.*',
+                    r'谢谢.*'
+                ]
+            }
+        }
+
+    def recognize(self, text: str) -> Intent:
+        """
+        识别意图
+
+        输入: "今天天气怎么样"
+        输出: Intent(domain=WEATHER, type=QUESTION, confidence=0.95)
+        """
+        import re
+
+        intent = Intent()
+        max_score = 0
+
+        for domain, rule in self.rules.items():
+            score = 0
+
+            # 关键词匹配
+            for keyword in rule.get('keywords', []):
+                if keyword in text:
+                    score += 0.3
+
+            # 正则匹配
+            for pattern in rule.get('patterns', []):
+                if re.match(pattern, text):
+                    score += 0.5
+
+            # 取最高分
+            if score > max_score:
+                max_score = score
+                intent.domain = domain
+                intent.confidence = min(score, 1.0)
+
+        # 判断意图类型
+        if '吗' in text or '怎么' in text:
+            intent.type = IntentType.QUESTION
+        elif any(word in text for word in ['播放', '打开', '关闭']):
+            intent.type = IntentType.COMMAND
+        else:
+            intent.type = IntentType.UNKNOWN
+
+        return intent
+```
+
+**策略2：语义相似度（准确）**
+
+```python
+class SemanticIntentRecognizer:
+    """基于语义相似度的意图识别"""
+
+    def __init__(self):
+        # 意图模板库（真实场景从数据库加载）
+        self.templates = {
+            IntentDomain.WEATHER: [
+                "今天天气怎么样",
+                "明天会下雨吗",
+                "气温多少度",
+                "需要带伞吗"
+            ],
+            IntentDomain.TIME: [
+                "现在几点了",
+                "今天星期几",
+                "今天几号",
+                "现在是什么时间"
+            ],
+            IntentDomain.MUSIC: [
+                "播放音乐",
+                "放一首歌",
+                "下一首",
+                "暂停播放"
+            ]
+        }
+
+        # 使用embedding模型（如sentence-transformers）
+        from sentence_transformers import SentenceTransformer
+        self.model = SentenceTransformer('paraphrase-multilingual-MiniLM-L12-v2')
+
+        # 预计算模板embeddings
+        self.template_embeddings = {}
+        for domain, templates in self.templates.items():
+            self.template_embeddings[domain] = self.model.encode(templates)
+
+    def recognize(self, text: str) -> Intent:
+        """
+        基于语义相似度识别
+
+        原理：计算用户输入与意图模板的相似度
+        """
+        from sklearn.metrics.pairwise import cosine_similarity
+        import numpy as np
+
+        # 编码用户输入
+        user_embedding = self.model.encode([text])
+
+        # 计算与所有模板的相似度
+        intent = Intent()
+        max_similarity = 0
+
+        for domain, embeddings in self.template_embeddings.items():
+            similarities = cosine_similarity(user_embedding, embeddings)
+            max_sim = np.max(similarities)
+
+            if max_sim > max_similarity:
+                max_similarity = max_sim
+                intent.domain = domain
+                intent.confidence = max_sim
+
+        return intent
+```
+
+**策略3：LLM分类（最准确）**
+
+```python
+class LLMIntentRecognizer:
+    """基于LLM的意图识别"""
+
+    def __init__(self, llm_client):
+        self.llm = llm_client
+
+    async def recognize(self, text: str) -> Intent:
+        """
+        使用LLM进行意图分类
+
+        优点：准确率最高、可处理复杂意图
+        缺点：延迟高、成本高
+        """
+        prompt = f"""
+分析用户输入的意图，返回JSON格式。
+
+用户输入: "{text}"
+
+请识别以下维度：
+1. type: question/command/chitchat/query/control
+2. domain: weather/time/music/navigation/shopping/general
+3. confidence: 0-1
+4. entities: 提取的实体（时间、地点等）
+
+仅返回JSON，不要其他内容。
+"""
+
+        response = await self.llm.generate(prompt, max_tokens=150)
+
+        # 解析JSON
+        import json
+        try:
+            result = json.loads(response)
+            intent = Intent()
+            intent.type = IntentType(result.get('type', 'unknown'))
+            intent.domain = IntentDomain(result.get('domain', 'general'))
+            intent.confidence = result.get('confidence', 0.5)
+            intent.entities = result.get('entities', {})
+            return intent
+        except:
+            return Intent()  # 解析失败返回空意图
+```
+
+---
+
+#### 4.7.4 意图路由
+
+```python
+class IntentRouter:
+    """意图路由器"""
+
+    def __init__(self):
+        self.recognizer = RuleBasedIntentRecognizer()
+
+        # 快速响应库（高频意图缓存）
+        self.quick_responses = {
+            '你好': '你好！我是智能助手，有什么可以帮你的吗？',
+            '谢谢': '不客气！很高兴能帮到你。',
+            '再见': '再见！期待下次为你服务。',
+            '你叫什么名字': '我叫小智，是你的语音助手。',
+        }
+
+    async def route(self, text: str) -> dict:
+        """
+        路由请求
+
+        返回：
+        {
+            'action': 'quick_reply' / 'llm' / 'api_call',
+            'response': '...',
+            'intent': Intent对象
+        }
+        """
+        # 1. 精确匹配（快速响应）
+        if text in self.quick_responses:
+            return {
+                'action': 'quick_reply',
+                'response': self.quick_responses[text],
+                'intent': Intent(type=IntentType.CHITCHAT)
+            }
+
+        # 2. 意图识别
+        intent = self.recognizer.recognize(text)
+
+        # 3. 根据意图路由
+        if intent.domain == IntentDomain.TIME:
+            # 时间查询 - 直接返回
+            from datetime import datetime
+            now = datetime.now()
+            response = f"现在是{now.strftime('%H:%M')}，{now.strftime('%Y年%m月%d日')}，星期{['一','二','三','四','五','六','日'][now.weekday()]}。"
+            return {
+                'action': 'quick_reply',
+                'response': response,
+                'intent': intent
+            }
+
+        elif intent.domain == IntentDomain.WEATHER:
+            # 天气查询 - 调用天气API
+            return {
+                'action': 'api_call',
+                'api': 'weather',
+                'intent': intent
+            }
+
+        elif intent.domain == IntentDomain.MUSIC:
+            # 音乐控制 - 触发控制命令
+            return {
+                'action': 'control',
+                'command': 'music_play',
+                'intent': intent
+            }
+
+        else:
+            # 其他意图 - 调用LLM
+            return {
+                'action': 'llm',
+                'intent': intent
+            }
+```
+
+---
+
+#### 4.7.5 使用示例
+
+```python
+# 示例：集成意图识别到处理流程
+async def handle_user_input(text: str):
+    """处理用户输入"""
+
+    router = IntentRouter()
+
+    # 意图路由
+    result = await router.route(text)
+
+    print(f"📍 意图: {result['intent'].domain}, "
+          f"类型: {result['intent'].type}, "
+          f"置信度: {result['intent'].confidence}")
+
+    # 根据路由结果处理
+    if result['action'] == 'quick_reply':
+        # 快速响应
+        response = result['response']
+        print(f"⚡ 快速回复: {response}")
+
+    elif result['action'] == 'api_call':
+        # API调用
+        if result['api'] == 'weather':
+            response = await call_weather_api()
+            print(f"🌤️ 天气查询: {response}")
+
+    elif result['action'] == 'control':
+        # 设备控制
+        await execute_control_command(result['command'])
+        response = "好的，已为你执行。"
+
+    else:
+        # LLM处理
+        response = await llm.generate(text)
+        print(f"🤖 LLM回复: {response}")
+
+    return response
+```
+
+---
+
+#### 4.7.6 配置参数
+
+```yaml
+intent_recognition:
+  enabled: true
+  strategy: rule          # rule / semantic / llm / hybrid
+
+  # 快速响应
+  quick_reply:
+    enabled: true
+    cache_size: 100       # 缓存高频问答数量
+
+  # 意图置信度阈值
+  confidence_threshold:
+    high: 0.8             # 高置信度，直接处理
+    medium: 0.5           # 中等置信度，需要确认
+    low: 0.3              # 低置信度，转LLM
+
+  # 语义模型（如果使用semantic策略）
+  semantic_model: paraphrase-multilingual-MiniLM-L12-v2
+
+  # 领域白名单
+  enabled_domains:
+    - weather
+    - time
+    - music
+    - general
+```
+
+---
+
+#### 4.7.7 性能对比
+
+| 策略 | 延迟 | 准确率 | 成本 | 适用场景 |
+|------|------|--------|------|----------|
+| **规则匹配** | <10ms | 70-80% | 免费 | 高频意图、闲聊 |
+| **语义相似度** | 50ms | 85-90% | 免费 | 中等复杂度 |
+| **LLM分类** | 500ms | 95%+ | ¥0.001/次 | 复杂意图、未知场景 |
+
+**推荐策略**：混合模式
+```python
+# 1. 先用规则匹配（<10ms）
+# 2. 置信度低时用语义相似度（50ms）
+# 3. 仍然不确定时用LLM（500ms）
+```
 
 ---
 
