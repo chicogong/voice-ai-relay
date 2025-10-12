@@ -820,2025 +820,292 @@ tts:
 ---
 ---
 
-## 4.5 实施方案详解（Implementation Roadmap）
+---
 
-本节提供详细的技术选型对比、架构设计方案、性能优化策略和实施路线图，帮助你系统性地构建Voice AI Relay。
+## 4.5 实施指南（Implementation Guide）
+
+技术选型 → 系统架构 → Docker部署 → 性能优化 → 实施路线
 
 ---
 
-### 4.5.1 技术选型对比分析
+### 4.5.1 技术选型速查表
 
-#### VAD引擎深度对比
+#### VAD（语音活动检测）
 
-| 方案 | 优势 | 劣势 | 适用场景 | 实施复杂度 | 推荐指数 |
-|------|------|------|----------|-----------|---------|
-| **WebRTC VAD** | • 极低延迟(<10ms)<br>• CPU消耗极低<br>• 工业级稳定性<br>• 无需GPU<br>• Python绑定成熟 | • 准确率中等(85-90%)<br>• 不支持语种识别<br>• 噪音环境表现一般<br>• 仅支持16kHz | **实时对话系统**<br>VoIP通话<br>语音助手<br>智能客服 | ⭐ 简单<br>`pip install webrtcvad` | ⭐⭐⭐⭐⭐ |
-| **Silero VAD** | • 高准确率(95%+)<br>• 抗噪能力强<br>• 支持多语言<br>• 模型小(1MB)<br>• 可在CPU运行 | • 延迟较高(50-100ms)<br>• 需要PyTorch环境<br>• CPU消耗中等<br>• 推理需要优化 | 高精度场景<br>嘈杂环境<br>会议转写<br>多人对话 | ⭐⭐ 中等<br>需要配置PyTorch | ⭐⭐⭐⭐ |
-| **能量检测** | • 实现极简<br>• 零依赖<br>• 延迟<5ms<br>• 可定制化 | • 准确率低(70-80%)<br>• 易受噪音干扰<br>• 无语音特征分析<br>• 阈值难调 | 原型开发<br>安静环境<br>快速测试<br>教育用途 | ⭐ 极简<br>20行代码 | ⭐⭐ |
-| **Azure/云VAD** | • 准确率最高(98%+)<br>• 持续优化<br>• 支持多场景<br>• 无需维护 | • 延迟高(200ms+)<br>• 有网络依赖<br>• 按量收费<br>• 数据上传 | 非实时场景<br>高质量要求<br>已有云服务<br>数据不敏感 | ⭐⭐⭐ 复杂<br>需要API集成 | ⭐⭐⭐ |
-| **PyAnnote** | • 学术级准确度<br>• 说话人识别<br>• 开源社区活跃 | • 延迟高(200ms+)<br>• 资源消耗大<br>• 配置复杂 | 会议场景<br>多人对话<br>研究项目 | ⭐⭐⭐⭐ 困难<br>依赖较多 | ⭐⭐ |
+| 方案 | 延迟 | 准确率 | 推荐 |
+|------|------|--------|------|
+| **WebRTC VAD** | 10ms | 90% | ⭐⭐⭐⭐⭐ 首选 |
+| Silero VAD | 50ms | 95% | ⭐⭐⭐⭐ 高精度 |
+| 能量检测 | 5ms | 80% | ⭐⭐ 原型测试 |
 
-**推荐组合方案**：
-
+**推荐配置**：
+```yaml
+vad:
+  engine: webrtc
+  mode: 2                 # 0宽松 1低码率 2激进(推荐) 3非常激进
+  frame_duration: 30      # 30ms最优
+  speech_threshold: 5     # 5帧(150ms)确认语音开始
+  silence_threshold: 20   # 20帧(600ms)确认语音结束
 ```
-场景1：实时对话（推荐） ✅
-┌──────────────────────────────────────┐
-│ 客户端：能量检测（预过滤）            │
-│    ↓                                  │
-│ 服务端主VAD：WebRTC VAD mode=2       │
-│    ↓                                  │
-│ 服务端辅助：Silero VAD (噪音时启用)  │
-└──────────────────────────────────────┘
-优点：延迟低、准确率高、成本低
-```
-
-```
-场景2：高精度转写
-┌──────────────────────────────────────┐
-│ 服务端：Silero VAD (主力)            │
-│    ↓                                  │
-│ 后处理：PyAnnote (说话人分离)        │
-└──────────────────────────────────────┘
-优点：准确率最高、适合会议
-```
-
-**实施建议**：
-
-1. **MVP阶段**：仅使用WebRTC VAD，满足80%场景
-   ```bash
-   pip install webrtcvad
-   ```
-
-2. **优化阶段**：增加Silero VAD作为备选，根据环境动态切换
-   ```yaml
-   vad:
-     primary: webrtc      # 默认
-     fallback: silero     # 噪音环境切换
-     noise_threshold: -30 # dB，低于此值切换到Silero
-   ```
-
-3. **生产阶段**：多级VAD策略，自适应选择
-   ```python
-   if noise_level < -30dB:
-       use_webrtc_vad()    # 安静环境
-   else:
-       use_silero_vad()    # 嘈杂环境
-   ```
 
 ---
 
-#### ASR引擎深度对比
+#### ASR（语音识别）
 
-| 方案 | 优势 | 劣势 | 成本 | RTF | 模型大小 | 推荐指数 |
-|------|------|------|------|-----|---------|---------|
-| **Whisper tiny** | • 完全免费<br>• 离线运行<br>• 99种语言<br>• 快速启动 | • 准确率一般(80-85%)<br>• 延迟较高<br>• CPU占用高 | **¥0** | 0.3 | 39MB | ⭐⭐⭐ |
-| **Whisper base** | • 免费开源<br>• 准确率良好(90%)<br>• 平衡性能<br>• 部署简单 | • 延迟中等<br>• 内存占用142MB<br>• 需要优化 | **¥0** | 0.5 | 142MB | ⭐⭐⭐⭐⭐ |
-| **Whisper small** | • 准确率高(95%)<br>• 质量接近云服务 | • 延迟较高<br>• 内存占用461MB | **¥0** | 1.0 | 461MB | ⭐⭐⭐⭐ |
-| **Faster-Whisper** | • 速度快5-10倍<br>• 准确率同Whisper<br>• 内存优化50%<br>• 支持GPU | • 安装复杂<br>• 需要CTranslate2<br>• 文档较少 | **¥0** | 0.05-0.1 | 142MB | ⭐⭐⭐⭐⭐ |
-| **Azure Speech** | • 准确率高(95%+)<br>• 延迟低(200ms)<br>• 标点自动化<br>• 实时流式<br>• 无需服务器 | • 按量收费<br>• 网络依赖<br>• 需要API密钥<br>• 数据上传 | ¥1/小时 | 实时 | 云端 | ⭐⭐⭐⭐ |
-| **Google Speech** | • 准确率最高(98%)<br>• 支持方言<br>• 持续优化 | • 费用较高<br>• 国内访问慢<br>• 配额限制 | ¥1.5/小时 | 实时 | 云端 | ⭐⭐⭐ |
-| **FunASR (阿里)** | • 中文准确率高<br>• 国内部署快<br>• 免费开源 | • 英文较弱<br>• 社区较小 | **¥0** | 0.3 | 300MB | ⭐⭐⭐⭐ |
+| 方案 | 延迟 | 准确率 | 成本/月 | 推荐 |
+|------|------|--------|---------|------|
+| **Whisper base** | 500ms | 90% | ¥0 | ⭐⭐⭐⭐⭐ 开源首选 |
+| Faster-Whisper | 100ms | 90% | ¥0 (+GPU) | ⭐⭐⭐⭐⭐ 生产推荐 |
+| Whisper tiny | 300ms | 85% | ¥0 | ⭐⭐⭐ 开发测试 |
+| Azure Speech | 200ms | 95% | ¥1/小时 | ⭐⭐⭐⭐ 云服务 |
 
-**RTF (Real-Time Factor)**：处理1秒音频所需时间
-- RTF=0.1：处理1秒音频需0.1秒（速度10x）✅ 理想
-- RTF=1.0：实时处理
-- RTF>1.0：慢于实时 ❌ 不可用
-
-**推荐方案对比**：
-
-**免费方案（适合开源项目、个人开发）**：
+**推荐配置**：
 ```yaml
 asr:
-  engine: whisper          # 或 faster-whisper
-  model: base              # 推荐：性价比最高
-  device: cpu              # 或 cuda（有GPU）
+  engine: whisper         # 或 faster-whisper
+  model: base             # tiny(39MB) base(142MB) small(461MB)
+  device: cpu             # 或 cuda
+  compute_type: int8      # CPU用int8，GPU用float16
   language: zh
-  compute_type: int8       # 量化加速2x
-  beam_size: 5             # 准确率与速度平衡
-
-# 性能指标：
-#   准确率: 90%
-#   延迟: 500ms (base) / 100ms (faster)
-#   成本: ¥0
-#   服务器: 4核8G ≈ ¥300/月
 ```
 
-**生产方案（适合商业应用）**：
-```yaml
-asr:
-  primary: faster-whisper  # 主力引擎
-  fallback: azure          # 失败时回退
-  model: base              # 或 small
-  device: cuda             # 必须用GPU
-  compute_type: float16    # GPU加速
-
-# 性能指标：
-#   准确率: 95%+
-#   延迟: 100-200ms
-#   成本: ¥25-50/月（混合）
-#   服务器: 4核8G + GPU ≈ ¥800/月
-```
-
-**成本详细对比（1000次对话/天，平均3秒/次）**：
-```
-Whisper本地方案：
-  音频处理: 1000次 × 3秒 = 50分钟/天 = 25小时/月
-  服务器成本: 4核8G ≈ ¥300/月
-  API成本: ¥0
-  总成本: ¥300/月
-
-Faster-Whisper方案（推荐）：
-  服务器成本: 4核8G + GPU(T4) ≈ ¥800/月
-  API成本: ¥0
-  总成本: ¥800/月
-  优势: 延迟低5倍，并发高3倍
-
-Azure云方案：
-  音频处理: 25小时/月 × ¥1/小时 = ¥25/月
-  服务器成本: 2核4G ≈ ¥100/月（轻量）
-  总成本: ¥125/月
-  优势: 准确率高、无需维护
-
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-结论：
-  对话量 < 3000次/天 → Whisper本地（成本低）
-  对话量 3000-10000次/天 → Faster-Whisper + GPU（性能好）
-  对话量 > 10000次/天 → 云服务（总成本更低）
-```
-
-**Whisper模型选择指南**：
-```
-tiny    (39MB):   开发测试、资源受限
-base    (142MB):  生产推荐、性价比最高 ✅
-small   (461MB):  高质量需求
-medium  (1.5GB):  专业应用（需GPU）
-large   (3GB):    极致质量（需8GB+ GPU）
-```
+**模型选择**：
+- `tiny`: 开发测试、资源受限
+- `base`: **生产推荐、性价比最高** ✅
+- `small`: 高质量需求
+- `medium/large`: 需GPU，专业应用
 
 ---
 
-#### LLM引擎深度对比
+#### LLM（大语言模型）
 
-| 方案 | 优势 | 劣势 | 成本 | TTFT | 质量 | 推荐指数 |
-|------|------|------|------|------|------|---------|
-| **GPT-3.5-turbo** | • 响应快(500ms)<br>• 质量优秀<br>• 稳定可靠<br>• API简单<br>• 支持流式 | • 按token收费<br>• 需要API密钥<br>• 国内需代理<br>• 上下文4K | ¥0.01/1K token | 500ms | ⭐⭐⭐⭐ | ⭐⭐⭐⭐⭐ |
-| **GPT-4-turbo** | • 质量最高<br>• 理解力强<br>• 上下文128K<br>• 多模态 | • 延迟高(2-3s)<br>• 费用贵(15x)<br>• 并发限制<br>• TTFT慢 | ¥0.15/1K token | 2000ms | ⭐⭐⭐⭐⭐ | ⭐⭐⭐ |
-| **Claude 3 Sonnet** | • 质量优秀<br>• 上下文200K<br>• 中文理解好<br>• 安全性高 | • 费用略高<br>• API限制<br>• 国内不可用<br>• 速度中等 | ¥0.015/1K | 800ms | ⭐⭐⭐⭐⭐ | ⭐⭐⭐⭐ |
-| **Ollama (Qwen)** | • 完全免费<br>• 无网络依赖<br>• 数据私密<br>• 可定制 | • 需要GPU<br>• 质量一般<br>• 延迟高(3-5s)<br>• 显存需求大(8GB+) | **¥0** | 3000ms+ | ⭐⭐⭐ | ⭐⭐⭐ |
-| **Ollama (Llama3)** | • 免费开源<br>• 质量接近GPT-3<br>• 社区活跃 | • 中文较弱<br>• 延迟高<br>• 需要16GB显存 | **¥0** | 2500ms | ⭐⭐⭐⭐ | ⭐⭐⭐ |
-| **通义千问** | • 国内可用<br>• 中文优秀<br>• 免费额度<br>• 速度快 | • 质量略逊GPT<br>• 并发限制<br>• 创意性一般 | ¥0.008/1K | 600ms | ⭐⭐⭐⭐ | ⭐⭐⭐⭐ |
-| **文心一言** | • 国内部署<br>• 免费额度<br>• 中文理解好 | • 质量不稳定<br>• API限制<br>• 速度慢 | ¥0.012/1K | 1000ms | ⭐⭐⭐ | ⭐⭐⭐ |
+| 方案 | 首字延迟 | 质量 | 成本/月 | 推荐 |
+|------|---------|------|---------|------|
+| **GPT-3.5-turbo** | 500ms | ⭐⭐⭐⭐ | ¥60 | ⭐⭐⭐⭐⭐ 商用首选 |
+| 通义千问 | 600ms | ⭐⭐⭐⭐ | ¥48 | ⭐⭐⭐⭐ 国内 |
+| Ollama本地 | 3000ms | ⭐⭐⭐ | ¥0 | ⭐⭐⭐ 离线/隐私 |
+| GPT-4 | 2000ms | ⭐⭐⭐⭐⭐ | ¥900 | ⭐⭐⭐ 高端 |
 
-**TTFT (Time To First Token)**：首个字符输出延迟（流式输出）
-
-**成本详细对比（1000次对话/天，平均200 token/次）**：
-
+**成本对比**（1000次/天，200 token/次）：
 ```
-GPT-3.5-turbo（推荐商用）：
-  Token消耗: 1000次 × 200 token = 200K token/天
-  月度消耗: 200K × 30天 = 6M token
-  月度成本: 6M ÷ 1000 × ¥0.01 = ¥60/月
-  优势: 质量好、速度快、稳定
-
-GPT-4-turbo：
-  月度成本: 6M ÷ 1000 × ¥0.15 = ¥900/月
-  优势: 质量最高
-  劣势: 成本高15倍
-
-Claude 3：
-  月度成本: 6M ÷ 1000 × ¥0.015 = ¥90/月
-  优势: 质量与GPT-3.5相当，上下文更长
-
-通义千问：
-  月度成本: 6M ÷ 1000 × ¥0.008 = ¥48/月
-  优势: 成本低20%，国内部署
-
-Ollama本地：
-  API成本: ¥0
-  服务器成本: GPU(4090 24GB) ≈ ¥2000/月
-  总成本: ¥2000/月
-
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-结论：
-  对话量 < 5000次/天 → 云API（GPT-3.5/千问）
-  对话量 > 10000次/天 → 本地部署（成本更低）
-  数据敏感场景 → 必须本地部署
+GPT-3.5:  ¥60/月  ← 推荐
+通义千问:  ¥48/月  (国内)
+Ollama:   ¥0 API (需GPU服务器)
 ```
 
-**推荐方案**：
-
-**方案1：开源免费（适合个人项目）**
+**推荐配置**：
 ```yaml
 llm:
-  provider: ollama
-  model: qwen:7b           # 或 llama3:8b
-  base_url: http://localhost:11434
-  max_tokens: 150          # 限制长度
-  temperature: 0.7
-  stream: true             # 流式输出
-
-# 硬件需求：
-#   GPU: 8GB+ 显存（1660Ti/2060起步）
-#   推理速度: 20-30 tokens/s
-#   延迟: TTFT=3s, 总时长=6-8s
-```
-
-**方案2：低成本商用（推荐）✅**
-```yaml
-llm:
-  provider: openai         # 或 qwen
+  provider: openai       # 或 qwen / ollama
   model: gpt-3.5-turbo
   api_key: sk-xxx
-  max_tokens: 150          # 控制成本
+  max_tokens: 150        # 控制成本
   temperature: 0.7
-  stream: true             # 降低感知延迟
-  timeout: 10              # 超时保护
-
-# 成本控制策略：
-#   1. 限制max_tokens（150足够对话）
-#   2. 清理历史（只保留最近3轮）
-#   3. 缓存高频问答（减少50% API调用）
-#   4. 设置预算告警
+  stream: true           # 流式输出降低感知延迟
 ```
-
-**方案3：高质量商用**
-```yaml
-llm:
-  provider: openai
-  model: gpt-4-turbo       # 或 claude-3-opus
-  max_tokens: 200
-  temperature: 0.7
-  stream: true
-
-# 适用场景：
-#   • 专业咨询（法律、医疗）
-#   • 高端客服
-#   • 复杂任务（推理、分析）
-```
-
-**性能优化建议**：
-
-1. **流式输出（必须）**：
-   ```python
-   # ❌ 非流式：等待完整响应（2秒+）
-   response = client.chat.completions.create(...)
-
-   # ✅ 流式：逐字输出（500ms开始）
-   stream = client.chat.completions.create(..., stream=True)
-   for chunk in stream:
-       yield chunk.choices[0].delta.content
-   ```
-
-2. **对话历史管理**：
-   ```python
-   # 只保留最近N轮，避免token浪费
-   history = conversation_history[-6:]  # 最近3轮（每轮2条）
-   ```
-
-3. **高频问答缓存**：
-   ```python
-   # 缓存常见问题答案
-   if question in faq_cache:
-       return faq_cache[question]  # 节省API调用
-   ```
 
 ---
 
-#### TTS引擎深度对比
+#### TTS（语音合成）
 
-| 方案 | 优势 | 劣势 | 成本 | 延迟 | 音质 | 推荐指数 |
-|------|------|------|------|------|------|---------|
-| **Edge TTS** | • **完全免费**<br>• 音质优秀<br>• 119种语言<br>• 400+音色<br>• 无需API密钥<br>• 部署简单 | • 非官方API<br>• 稳定性存疑<br>• 并发限制<br>• 可能被封<br>• 无SLA保证 | **¥0** | 200ms | ⭐⭐⭐⭐ | ⭐⭐⭐⭐⭐ |
-| **Azure TTS** | • 官方支持<br>• 稳定可靠<br>• 音质顶级<br>• SSML支持<br>• 情感控制<br>• Neural音色 | • 按字符收费<br>• 需要API密钥<br>• 配置复杂 | ¥0.03/1K字符 | 150ms | ⭐⭐⭐⭐⭐ | ⭐⭐⭐⭐ |
-| **Google TTS** | • 音质好<br>• WaveNet音色<br>• 多语言<br>• 稳定性高 | • 费用高3倍<br>• 国内访问慢<br>• API配置复杂 | ¥0.10/1K | 200ms | ⭐⭐⭐⭐⭐ | ⭐⭐⭐ |
-| **OpenAI TTS** | • 音质自然<br>• 情感丰富<br>• 6种音色<br>• API简单 | • 费用中等<br>• 音色选择少<br>• 定制性弱 | ¥0.015/1K | 300ms | ⭐⭐⭐⭐ | ⭐⭐⭐⭐ |
-| **Piper TTS** | • 开源免费<br>• 完全本地<br>• 低延迟<br>• 隐私保护 | • 音质一般<br>• 音色少<br>• 中文支持弱<br>• 情感单一 | **¥0** | 100ms | ⭐⭐⭐ | ⭐⭐⭐ |
-| **Coqui TTS** | • 开源免费<br>• 可训练<br>• 多语言 | • 配置复杂<br>• 依赖多<br>• 资源消耗大 | **¥0** | 500ms | ⭐⭐⭐ | ⭐⭐ |
-| **MeloTTS** | • 开源免费<br>• 中英混合好<br>• 音质不错 | • 项目较新<br>• 音色少<br>• 社区小 | **¥0** | 200ms | ⭐⭐⭐⭐ | ⭐⭐⭐ |
+| 方案 | 延迟 | 音质 | 成本/月 | 推荐 |
+|------|------|------|---------|------|
+| **Edge TTS** | 200ms | ⭐⭐⭐⭐ | **¥0** | ⭐⭐⭐⭐⭐ 开源首选 |
+| Azure TTS | 150ms | ⭐⭐⭐⭐⭐ | ¥27 | ⭐⭐⭐⭐ 商业 |
+| OpenAI TTS | 300ms | ⭐⭐⭐⭐ | ¥14 | ⭐⭐⭐⭐ 性价比 |
 
-**成本详细对比（1000次对话/天，平均30字/次）**：
-
-```
-Edge TTS（强烈推荐）：
-  字符消耗: 1000次 × 30字 = 30K字/天 = 900K字/月
-  月度成本: ¥0
-  优势: 完全免费、音质好
-  风险: 可能被限流（但实测稳定）
-
-Azure TTS：
-  月度成本: 900K ÷ 1000 × ¥0.03 = ¥27/月
-  优势: 官方支持、稳定可靠
-
-Google TTS：
-  月度成本: 900K ÷ 1000 × ¥0.10 = ¥90/月
-  优势: WaveNet音质最好
-  劣势: 成本高3倍
-
-OpenAI TTS：
-  月度成本: 900K ÷ 1000 × ¥0.015 = ¥13.5/月
-  优势: 性价比高、情感自然
-
-Piper本地：
-  服务器成本: 忽略不计（CPU即可）
-  月度成本: ¥0
-  优势: 完全离线、隐私保护
-
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-结论：
-  开源项目 → Edge TTS（免费音质好）✅
-  商业应用 → Azure TTS（稳定可靠）
-  极致音质 → Google WaveNet
-  本地部署 → Piper TTS（离线场景）
-```
-
-**推荐方案**：
-
-**方案1：开源推荐（强烈推荐）✅**
+**推荐配置**：
 ```yaml
 tts:
   engine: edge-tts
-  voice: zh-CN-XiaoxiaoNeural   # 女声，温柔自然
-  rate: +0%                      # 语速（-50% ~ +100%）
-  volume: +0%                    # 音量
-  pitch: +0Hz                    # 音调
-
-# 备选音色：
-#   zh-CN-XiaoyiNeural    - 女声，活泼亲切
-#   zh-CN-YunxiNeural     - 男声，沉稳专业
-#   zh-CN-YunjianNeural   - 男声，新闻播报
-```
-
-**方案2：商业方案**
-```yaml
-tts:
-  engine: azure
-  subscription_key: xxx
-  region: eastasia             # 东亚区域（延迟低）
-  voice: zh-CN-XiaoxiaoNeural
-  style: cheerful              # 情感：开朗
-  # style选项: cheerful, sad, angry, friendly, calm
-  rate: 1.0                    # 语速倍数
-  pitch: 0                     # 音调偏移
-```
-
-**方案3：本地方案**
-```yaml
-tts:
-  engine: piper
-  model: zh_CN-huayan-medium
-  speaker: 0                   # 音色ID
-  length_scale: 1.0            # 语速
-  noise_scale: 0.667           # 噪音
-```
-
-**音色推荐（Edge TTS/Azure）**：
-
-```
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-中文女声（推荐）
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-zh-CN-XiaoxiaoNeural  ⭐⭐⭐⭐⭐
-  特点: 温柔自然、最受欢迎、适合客服/助手
-  年龄: 20-30岁
-  风格: 亲和力强
-
-zh-CN-XiaoyiNeural    ⭐⭐⭐⭐
-  特点: 活泼亲切、适合教育/娱乐
-  年龄: 18-25岁
-  风格: 年轻活力
-
-zh-CN-XiaochenNeural  ⭐⭐⭐⭐
-  特点: 甜美可爱、适合童话/讲故事
-  年龄: 16-22岁
-  风格: 少女感
-
-zh-CN-XiaomengNeural  ⭐⭐⭐
-  特点: 温婉知性、适合朗读
-  年龄: 25-35岁
-  风格: 成熟稳重
-
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-中文男声
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-zh-CN-YunxiNeural     ⭐⭐⭐⭐⭐
-  特点: 沉稳专业、适合客服/播报
-  年龄: 28-38岁
-  风格: 商务范
-
-zh-CN-YunjianNeural   ⭐⭐⭐⭐
-  特点: 新闻播报、适合正式场合
-  年龄: 35-45岁
-  风格: 权威感
-
-zh-CN-YunyangNeural   ⭐⭐⭐⭐
-  特点: 年轻活力、适合互动
-  年龄: 22-30岁
-  风格: 青春阳光
-
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-英文音色
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-en-US-AriaNeural      ⭐⭐⭐⭐⭐
-  特点: 女声、自然流畅、美式口音
-
-en-US-GuyNeural       ⭐⭐⭐⭐⭐
-  特点: 男声、专业可靠、适合商务
-
-en-GB-SoniaNeural     ⭐⭐⭐⭐
-  特点: 女声、英式口音、优雅
-
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-```
-
-**SSML高级控制（Azure）**：
-
-```xml
-<speak version="1.0" xmlns="http://www.w3.org/2001/10/synthesis" xml:lang="zh-CN">
-    <voice name="zh-CN-XiaoxiaoNeural">
-        <prosody rate="1.2" pitch="+5%">
-            你好！
-        </prosody>
-        <break time="500ms"/>
-        <prosody volume="+20%">
-            今天天气真不错！
-        </prosody>
-        <emphasis level="strong">非常</emphasis>开心见到你。
-    </voice>
-</speak>
+  voice: zh-CN-XiaoxiaoNeural  # 女声，温柔自然(最受欢迎)
+  # 其他: zh-CN-YunxiNeural(男声) zh-CN-XiaoyiNeural(活泼)
+  rate: +0%
 ```
 
 ---
 
-### 4.5.2 系统架构详细方案
+### 4.5.2 系统架构
 
-（由于内容较长，我将在下一部分继续完成架构设计、数据流、部署方案和实施路线图...）
+```
+客户端 (Web/移动/IoT)
+    ↓ WebSocket (wss://)
+Nginx (负载均衡 + SSL)
+    ↓
+FastAPI (会话管理)
+    ↓
+处理管道: VAD → ASR → LLM → TTS
+    ↓
+Redis (Session + 队列)
+```
+
+**技术栈**：
+- 前端: HTML5 + JavaScript (原生API)
+- 后端: Python 3.10 + FastAPI
+- WebSocket: Uvicorn + Gunicorn
+- 缓存/队列: Redis 7.0+
+- VAD: webrtcvad
+- ASR: Whisper / faster-whisper
+- LLM: OpenAI API / Ollama
+- TTS: edge-tts
+- 部署: **Docker + Docker Compose**
 
 ---
 
-### 4.5.2 系统架构详细方案
-
-#### 整体架构设计（4层架构）
+### 4.5.3 完整对话流程
 
 ```
-┌───────────────────────────────────────────────────────────────────┐
-│                          客户端层 (Client)                          │
-├───────────────────────────────────────────────────────────────────┤
-│  Web浏览器       移动端APP        IoT设备         桌面应用          │
-│  (WebRTC)        (Native SDK)     (嵌入式)       (Electron)        │
-│  • 录音采集      • 原生API录音    • 硬件VAD       • Node.js集成   │
-│  • 实时播放      • 低延迟播放     • GPIO控制      • 系统集成       │
-│  • WebSocket     • WebSocket      • MQTT         • WebSocket      │
-└─────────────────┬─────────────────────────────────────────────────┘
-                  │ WebSocket (wss://) + JWT认证
-                  ↓
-┌───────────────────────────────────────────────────────────────────┐
-│                      接入层 (Gateway Layer)                        │
-├───────────────────────────────────────────────────────────────────┤
-│  Nginx / HAProxy / Caddy                                          │
-│  • 负载均衡 (least_conn)                                          │
-│  • TLS/SSL终止 (Let's Encrypt)                                    │
-│  • WebSocket升级处理                                              │
-│  • JWT认证 & 鉴权                                                 │
-│  • 限流防护 (rate limit: 100 req/min)                            │
-│  • DDoS防护                                                       │
-│  • 健康检查 (每5秒检查一次)                                        │
-│  • 日志记录                                                       │
-└─────────────────┬─────────────────────────────────────────────────┘
-                  │ HTTP/WebSocket
-                  ↓
-┌───────────────────────────────────────────────────────────────────┐
-│                    会话管理层 (Session Layer)                      │
-├───────────────────────────────────────────────────────────────────┤
-│  SessionManager (Python FastAPI)                                  │
-│                                                                   │
-│  核心功能：                                                        │
-│  ✓ 会话生命周期管理                                               │
-│    • 创建: session_id生成 (UUID4)                                 │
-│    • 维持: 心跳机制 (每30秒)                                       │
-│    • 销毁: 超时/主动断开 (5分钟无活动)                            │
-│                                                                   │
-│  ✓ 状态机管理                                                     │
-│    DISCONNECTED → CONNECTING → CONNECTED → READY                  │
-│    → PROCESSING → IDLE → CLOSING → DISCONNECTED                   │
-│                                                                   │
-│  ✓ 并发控制                                                       │
-│    • 单会话: 1个处理任务                                          │
-│    • 全局: 最多N个并发会话 (配置)                                 │
-│    • 队列: 超过限制时排队等待                                      │
-│                                                                   │
-│  ✓ 指标统计                                                       │
-│    • 活跃连接数                                                   │
-│    • 处理耗时                                                     │
-│    • 错误率                                                       │
-│    • Token消耗                                                    │
-│                                                                   │
-│  存储: Redis (session数据、状态、队列)                             │
-└─────────────────┬─────────────────────────────────────────────────┘
-                  │ 消息路由
-                  ↓
-┌───────────────────────────────────────────────────────────────────┐
-│                   处理管道层 (Pipeline Layer)                      │
-├───────────────────────────────────────────────────────────────────┤
-│                                                                   │
-│  ┌──────────────────────────────────────────────────────────┐   │
-│  │  ProcessingPipeline                                      │   │
-│  │                                                          │   │
-│  │  ┌──────┐   ┌──────┐   ┌──────┐   ┌──────┐           │   │
-│  │  │ VAD  │ → │ ASR  │ → │ LLM  │ → │ TTS  │           │   │
-│  │  └──┬───┘   └──┬───┘   └──┬───┘   └──┬───┘           │   │
-│  │     │          │          │          │                │   │
-│  │  [音频块]   [文本]     [回复]     [音频]              │   │
-│  │   30ms      "..."     "..."     base64              │   │
-│  │                                                          │   │
-│  │  处理模式：                                               │   │
-│  │  • 串行模式: VAD→ASR→LLM→TTS (保证顺序)               │   │
-│  │  • 流式模式: LLM流式输出 → 逐句TTS (降低延迟)         │   │
-│  │  • 并行模式: 多个会话独立处理 (提高吞吐)               │   │
-│  └──────────────────────────────────────────────────────────┘   │
-│                                                                   │
-│  处理器池 (Processor Pool)：                                      │
-│  ┌────────────────┐  ┌────────────────┐  ┌──────────────┐      │
-│  │ VAD Pool (10)  │  │ ASR Pool (5)   │  │ TTS Pool (3) │      │
-│  │ • WebRTC       │  │ • Whisper      │  │ • Edge TTS   │      │
-│  │ • Silero       │  │ • Azure备用    │  │ • Azure备用  │      │
-│  └────────────────┘  └────────────────┘  └──────────────┘      │
-│                                                                   │
-│  异步任务队列 (Redis Queue)：                                     │
-│  • asr_queue: 待识别音频                                         │
-│  • llm_queue: 待生成文本                                         │
-│  • tts_queue: 待合成文本                                         │
-│                                                                   │
-└─────────────────┬─────────────────────────────────────────────────┘
-                  │ 事件通知
-                  ↓
-┌───────────────────────────────────────────────────────────────────┐
-│                  回调插件层 (Callback Layer)                       │
-├───────────────────────────────────────────────────────────────────┤
-│  CallbackManager                                                  │
-│                                                                   │
-│  事件类型：                                                        │
-│  • on_connect / on_disconnect                                     │
-│  • on_audio_received                                              │
-│  • on_speech_start / on_speech_end                                │
-│  • on_text_received (ASR结果)                                     │
-│  • on_llm_response (AI回复)                                       │
-│  • on_tts_generated (合成音频)                                    │
-│  • on_error (错误事件)                                            │
-│                                                                   │
-│  回调方式：                                                        │
-│  1. 进程内回调: Python函数                                        │
-│  2. HTTP Webhook: POST到外部URL                                   │
-│  3. WebSocket转发: 推送到其他服务                                 │
-│  4. 消息队列: 发送到Kafka/RabbitMQ                                │
-│                                                                   │
-│  应用场景：                                                        │
-│  • 业务逻辑扩展 (订单查询、天气查询)                              │
-│  • 数据持久化 (对话记录、用户画像)                                │
-│  • 第三方集成 (CRM、工单系统)                                     │
-│  • 监控告警 (Prometheus、钉钉)                                    │
-│  • 审计日志 (ELK、Splunk)                                        │
-└───────────────────────────────────────────────────────────────────┘
-```
+T=0ms      用户开始说话
+T=30ms     发送音频块 (30ms, 960字节)
+T=150ms    VAD: 语音开始 ✅
+T=2000ms   用户说完并停顿
+T=2600ms   VAD: 语音结束 ✅ (600ms确认)
+T=3100ms   ASR: 识别完成 (500ms)
+           → "今天天气怎么样"
+T=3600ms   LLM: 首字输出 (500ms)
+           → 开始显示 "今"
+T=4800ms   LLM: 完整输出 (1700ms)
+           → "今天北京晴，温度15-25度"
+T=5000ms   TTS: 合成完成 (200ms)
+           → 播放语音
+T=8000ms   播放结束
 
-#### 技术栈完整清单
-
-| 层级 | 技术选型 | 版本 | 理由 |
-|------|---------|------|------|
-| **前端** | HTML5 + JavaScript | ES6+ | • 原生API、无框架依赖<br>• 浏览器兼容性好<br>• 学习成本低 |
-| **录音** | getUserMedia + AudioWorklet | Web Audio API | • 低延迟音频处理<br>• 实时重采样<br>• 浏览器原生 |
-| **网络** | WebSocket | RFC 6455 | • 双向通信<br>• 低延迟<br>• 二进制支持 |
-| **后端框架** | Python + FastAPI | 3.10+ / 0.104+ | • 异步高性能<br>• WebSocket原生支持<br>• AI生态完善<br>• 类型提示 |
-| **Web服务器** | Uvicorn + Gunicorn | 0.24+ / 21+ | • ASGI服务器<br>• 多worker支持<br>• 平滑重启 |
-| **反向代理** | Nginx | 1.24+ | • 高性能负载均衡<br>• WebSocket支持<br>• SSL终止<br>• 成熟稳定 |
-| **会话存储** | Redis | 7.0+ | • 内存数据库<br>• 支持过期策略<br>• 分布式session<br>• Pub/Sub |
-| **消息队列** | Redis Stream | 7.0+ | • 轻量级队列<br>• 消费者组<br>• ACK机制<br>• 与session共用 |
-| **VAD** | webrtcvad + Silero | 2.0.10 / torch | • 低延迟<br>• 高准确率<br>• CPU友好 |
-| **ASR** | faster-whisper | 0.10+ | • Whisper优化版<br>• 速度快5倍<br>• 准确率高 |
-| **LLM** | OpenAI API | GPT-3.5-turbo | • 响应快<br>• 质量好<br>• 流式输出 |
-| **TTS** | edge-tts | 6.1+ | • 完全免费<br>• 音质优秀<br>• 多音色 |
-| **监控** | Prometheus + Grafana | 2.47+ / 10.2+ | • 开源免费<br>• 可视化好<br>• 告警灵活 |
-| **日志** | Python logging + Loki | stdlib / 2.9+ | • 结构化日志<br>• 集中式存储<br>• Grafana集成 |
-| **容器化** | Docker + Docker Compose | 24+ / 2.23+ | • 环境一致性<br>• 快速部署<br>• 资源隔离 |
-| **编排** | Kubernetes (可选) | 1.28+ | • 自动扩缩容<br>• 滚动更新<br>• 服务发现 |
-
----
-
-### 4.5.3 数据流详细设计
-
-#### 完整对话流程（时序图 + 延迟分析）
-
-```
-┌─────────┐          ┌─────────┐          ┌─────────────────────────┐
-│  客户端  │          │  服务端  │          │    AI处理管道            │
-└────┬────┘          └────┬────┘          └────┬────────────────────┘
-     │                    │                     │
-T=0  │ ① 用户开始说话      │                     │
-     │ getUserMedia()    │                     │
-     │ ─────────────────▶│                     │
-     │                    │                     │
-T=30ms │ ② 发送音频块(30ms) │                     │
-     │ WS.send(960bytes) │                     │
-     │ ──────────────────▶│                     │
-     │                    │ ③ VAD检测            │
-     │                    │ is_speech?          │
-     │                    │ ────────────────────▶│
-     │                    │ speech_frames++     │
-     │                    │◀────────────────────│
-     │                    │ (未确认,继续等待)     │
-     │                    │                     │
-T=60-150ms │ 持续发送音频...   │                     │
-     │ ──────────────────▶│ ────────────────────▶│
-     │                    │ frames = 2, 3, 4... │
-     │                    │                     │
-T=150ms │                   │ ④ VAD确认:语音开始! │
-     │                    │◀────────────────────│
-     │◀────────{type:speech_start}──────────────│
-     │ 📢 "用户说话中..."   │ 开始缓冲音频         │
-     │                    │ buffer = []         │
-     │                    │                     │
-T=150-2000ms │ 持续说话...  │                     │
-     │ ──────────────────▶│ ────────────────────▶│
-     │                    │ buffer += chunk     │
-     │                    │ (累计62帧=1850ms)   │
-     │                    │                     │
-T=2000ms │ 用户停顿(说完)  │                     │
-     │                    │                     │
-T=2000-2600ms │ 静音检测    │                     │
-     │ 发送静音块...       │ silence_frames++    │
-     │ ──────────────────▶│ ────────────────────▶│
-     │                    │ 10, 15, 20帧...     │
-     │                    │                     │
-T=2600ms │                  │ ⑤ VAD确认:语音结束! │
-     │                    │◀────────────────────│
-     │◀────────{type:speech_end}────────────────│
-     │ 📢 "识别中..."      │                     │
-     │                    │ ⑥ 合并音频数据       │
-     │                    │ audio = join(buffer)│
-     │                    │ size = 2秒          │
-     │                    │                     │
-     │                    │ ⑦ ASR识别开始        │
-     │                    │ ────────────────────▶│
-     │                    │ Whisper.transcribe()│
-     │                    │ (CPU密集型)         │
-     │                    │                     │
-T=3100ms │                  │ ⑧ ASR完成(耗时500ms)│
-     │                    │◀────────────────────│
-     │◀────────{type:text, data:"今天天气怎么样"}──│
-     │ 📝 显示识别文本      │                     │
-     │                    │                     │
-     │                    │ ⑨ LLM生成开始        │
-     │                    │ ────────────────────▶│
-     │                    │ OpenAI API(stream)  │
-     │                    │                     │
-T=3600ms │                  │ ⑩ LLM首字输出(TTFT=500ms)│
-     │◀────────{type:reply, data:"今", done:false}──│
-     │ 💬 开始显示回复      │                     │
-     │                    │◀─────────────────────│
-     │◀────────{type:reply, data:"天"}──────────│
-     │◀────────{type:reply, data:"北"}──────────│
-     │◀────────{type:reply, data:"京"}──────────│
-     │ ... 持续流式输出 ...│                     │
-     │                    │                     │
-T=4800ms │                  │ ⑪ LLM完成(总耗时1700ms)│
-     │◀────────{type:reply, done:true}──────────│
-     │ ✅ "今天北京晴，温度15-25度" │             │
-     │                    │                     │
-     │                    │ ⑫ TTS合成开始        │
-     │                    │ ────────────────────▶│
-     │                    │ edge-tts.synthesize()│
-     │                    │                     │
-T=5000ms │                  │ ⑬ TTS完成(耗时200ms)│
-     │◀────────{type:voice, data:"base64_mp3"}──│
-     │ 🔊 开始播放语音      │                     │
-     │ AudioContext.play()│                     │
-     │                    │                     │
-T=5000-8000ms │ 播放中... │                     │
-     │ (持续3秒)           │                     │
-     │                    │                     │
-T=8000ms │ ✅ 对话完成      │                     │
-     │                    │                     │
-
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-总延迟分析:
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-用户说完 (T=2000) → 听到回复 (T=5000) = 3000ms
-
-延迟构成:
-  ① VAD确认(语音结束): 600ms (silence_threshold=20帧)
-  ② ASR识别:            500ms (Whisper base)
-  ③ LLM生成(TTFT):      500ms (GPT-3.5首字)
-  ④ LLM生成(完整):      1700ms (总生成时间)
-  ⑤ TTS合成:            200ms (Edge TTS)
-  ⑥ 网络传输:           ~50ms
-
-实际感知延迟 = 600 + 500 + 500 = 1600ms
-  (因为LLM流式输出，用户在500ms后就开始看到文字)
-
-优化后目标: < 1000ms
-```
-
-#### 数据格式规范
-
-**音频数据格式**：
-```
-客户端 → 服务端 (Input):
-  格式: PCM16
-  采样率: 16000 Hz
-  声道: 1 (Mono)
-  位深: 16-bit signed integer
-  字节序: Little Endian
-  帧大小: 960 bytes (30ms)
-  传输: Base64编码 或 二进制WebSocket
-
-服务端 → 客户端 (Output):
-  格式: MP3 (默认) 或 WAV
-  采样率: 16000 Hz (或更高)
-  码率: 64kbps (MP3)
-  传输: Base64编码
-```
-
-**WebSocket消息格式**：
-```json
-// 1. 初始化
-{
-  "type": "init",
-  "data": {
-    "version": "1.0",
-    "client_id": "web_xxx",
-    "config": {
-      "vad_mode": 2,
-      "asr_language": "zh",
-      "llm_model": "gpt-3.5-turbo",
-      "tts_voice": "zh-CN-XiaoxiaoNeural"
-    }
-  }
-}
-
-// 2. 服务端就绪
-{
-  "type": "ready",
-  "data": {
-    "session_id": "sess_abc123",
-    "status": "ready",
-    "timestamp": 1234567890
-  }
-}
-
-// 3. 音频数据
-{
-  "type": "audio",
-  "data": "base64_encoded_pcm16_data...",
-  "metadata": {
-    "seq": 1,
-    "timestamp": 1234567890
-  }
-}
-
-// 4. 语音开始
-{
-  "type": "speech_start",
-  "data": {
-    "timestamp": 1234567890
-  }
-}
-
-// 5. ASR文本
-{
-  "type": "text",
-  "data": "今天天气怎么样",
-  "metadata": {
-    "confidence": 0.95,
-    "language": "zh",
-    "duration": 2.1
-  }
-}
-
-// 6. LLM回复(流式)
-{
-  "type": "reply",
-  "data": "今天",
-  "done": false,
-  "metadata": {
-    "model": "gpt-3.5-turbo",
-    "tokens": 2
-  }
-}
-
-// 7. LLM完成
-{
-  "type": "reply",
-  "data": "今天北京晴，温度15-25度，适合出行。",
-  "done": true,
-  "metadata": {
-    "total_tokens": 18,
-    "cost": 0.00018
-  }
-}
-
-// 8. TTS音频
-{
-  "type": "voice",
-  "data": "base64_encoded_mp3_data...",
-  "metadata": {
-    "format": "mp3",
-    "duration": 3.2,
-    "voice": "zh-CN-XiaoxiaoNeural"
-  }
-}
-
-// 9. 错误
-{
-  "type": "error",
-  "data": {
-    "code": 5001,
-    "message": "ASR service unavailable",
-    "details": "Whisper model timeout"
-  }
-}
-
-// 10. 心跳
-{
-  "type": "heartbeat",
-  "data": {
-    "timestamp": 1234567890
-  }
-}
+━━━━━━━━━━━━━━━━━━━━━━━━━
+总延迟: 2000ms(说话) → 5000ms(听到) = 3000ms
+感知延迟: 600+500+500 = 1600ms ✅ (流式)
 ```
 
 ---
 
-### 4.5.4 部署方案详细设计
+### 4.5.4 Docker部署（一键启动）
 
-#### 方案1：单机部署 (适合MVP/小型应用)
+#### 部署文件结构
 
-**架构图**：
 ```
-┌──────────────────────────────────────────────┐
-│   云服务器 (4核8G)                            │
-│   Ubuntu 22.04 LTS                           │
-│   ¥300-500/月                                │
-│                                              │
-│  ┌────────────────────────────────────────┐ │
-│  │  Nginx :80 / :443                      │ │
-│  │  • 反向代理                            │ │
-│  │  • SSL终止 (Let's Encrypt)            │ │
-│  │  • WebSocket升级                       │ │
-│  │  • 静态文件服务                        │ │
-│  └────────────┬───────────────────────────┘ │
-│               │                              │
-│  ┌────────────▼───────────────────────────┐ │
-│  │  FastAPI :8000                         │ │
-│  │  • 4 workers (Gunicorn)                │ │
-│  │  • WebSocket服务                       │ │
-│  │  • VAD/ASR/LLM/TTS处理                │ │
-│  │  • 异步I/O                             │ │
-│  └────────────┬───────────────────────────┘ │
-│               │                              │
-│  ┌────────────▼───────────────────────────┐ │
-│  │  Redis :6379                           │ │
-│  │  • Session存储                         │ │
-│  │  • 消息队列 (Stream)                   │ │
-│  │  • 缓存 (高频问答)                     │ │
-│  └────────────────────────────────────────┘ │
-│                                              │
-│  ┌────────────────────────────────────────┐ │
-│  │  AI Models (本地)                      │ │
-│  │  • Whisper base (142MB)                │ │
-│  │  • (可选) GPU加速                      │ │
-│  └────────────────────────────────────────┘ │
-└──────────────────────────────────────────────┘
-
-公网访问: https://your-domain.com
-```
-
-**配置建议**：
-```yaml
-# 服务器规格
-CPU: 4核 @ 2.5GHz+ (Intel/AMD)
-内存: 8GB RAM
-存储: 50GB SSD
-带宽: 5Mbps (上下行对等)
-系统: Ubuntu 22.04 LTS
-
-# 性能预估
-并发连接: 50-100
-每秒请求: 10-20 QPS
-月度成本: ¥300-500
-
-# 推荐云服务商
-阿里云: 计算型c6 / 4核8G / ¥350/月
-腾讯云: 标准型S5 / 4核8G / ¥330/月
-华为云: 通用型S6 / 4核8G / ¥380/月
-```
-
-**完整部署步骤**：
-
-```bash
-# ==========================================
-# 步骤1: 系统准备
-# ==========================================
-# 更新系统
-sudo apt update && sudo apt upgrade -y
-
-# 安装基础软件
-sudo apt install -y git vim curl wget htop \
-                    build-essential python3.10 python3-pip \
-                    nginx redis-server certbot python3-certbot-nginx \
-                    ffmpeg
-
-# ==========================================
-# 步骤2: 克隆项目
-# ==========================================
-cd /opt
-sudo git clone https://github.com/your/voice-ai-relay.git
-cd voice-ai-relay
-sudo chown -R $USER:$USER .
-
-# ==========================================
-# 步骤3: Python环境
-# ==========================================
-# 创建虚拟环境
-python3 -m venv venv
-source venv/bin/activate
-
-# 安装依赖
-pip install --upgrade pip
-pip install -r requirements.txt
-
-# 下载Whisper模型(首次运行自动下载)
-python -c "import whisper; whisper.load_model('base')"
-
-# ==========================================
-# 步骤4: 配置环境变量
-# ==========================================
-cp .env.example .env
-vi .env
-
-# 填写以下内容:
-VAD_ENGINE=webrtc
-ASR_ENGINE=whisper
-ASR_MODEL=base
-LLM_PROVIDER=openai
-LLM_API_KEY=sk-xxx            # 填写你的OpenAI API密钥
-LLM_MODEL=gpt-3.5-turbo
-TTS_ENGINE=edge-tts
-TTS_VOICE=zh-CN-XiaoxiaoNeural
-REDIS_URL=redis://localhost:6379
-LOG_LEVEL=INFO
-
-# ==========================================
-# 步骤5: 配置Redis
-# ==========================================
-sudo vi /etc/redis/redis.conf
-
-# 修改以下配置:
-bind 127.0.0.1                # 仅本地访问
-maxmemory 512mb               # 最大内存
-maxmemory-policy allkeys-lru  # 淘汰策略
-save ""                       # 关闭RDB持久化(可选)
-
-# 重启Redis
-sudo systemctl restart redis-server
-sudo systemctl enable redis-server
-
-# ==========================================
-# 步骤6: 配置Nginx
-# ==========================================
-sudo vi /etc/nginx/sites-available/voice-relay
-
-# 填写以下内容:
-upstream fastapi_backend {
-    least_conn;  # 最少连接负载均衡
-    server 127.0.0.1:8000;
-}
-
-server {
-    listen 80;
-    server_name your-domain.com;  # 替换为你的域名
-
-    # 客户端上传限制
-    client_max_body_size 10M;
-
-    # 静态文件
-    location / {
-        root /opt/voice-ai-relay/client/web;
-        index index.html;
-        try_files $uri $uri/ /index.html;
-    }
-
-    # WebSocket代理
-    location /ws {
-        proxy_pass http://fastapi_backend;
-        proxy_http_version 1.1;
-        proxy_set_header Upgrade $http_upgrade;
-        proxy_set_header Connection "upgrade";
-        proxy_set_header Host $host;
-        proxy_set_header X-Real-IP $remote_addr;
-        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto $scheme;
-
-        # WebSocket超时
-        proxy_connect_timeout 7d;
-        proxy_send_timeout 7d;
-        proxy_read_timeout 7d;
-    }
-
-    # API接口
-    location /api {
-        proxy_pass http://fastapi_backend;
-        proxy_set_header Host $host;
-        proxy_set_header X-Real-IP $remote_addr;
-        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-    }
-
-    # 健康检查
-    location /health {
-        proxy_pass http://fastapi_backend/health;
-        access_log off;
-    }
-}
-
-# 启用配置
-sudo ln -s /etc/nginx/sites-available/voice-relay /etc/nginx/sites-enabled/
-sudo nginx -t
-sudo systemctl reload nginx
-
-# ==========================================
-# 步骤7: 配置SSL (Let's Encrypt)
-# ==========================================
-sudo certbot --nginx -d your-domain.com
-
-# 自动续期测试
-sudo certbot renew --dry-run
-
-# ==========================================
-# 步骤8: 配置Systemd服务
-# ==========================================
-sudo vi /etc/systemd/system/voice-relay.service
-
-# 填写以下内容:
-[Unit]
-Description=Voice AI Relay Service
-After=network.target redis-server.service
-
-[Service]
-Type=notify
-User=ubuntu
-Group=ubuntu
-WorkingDirectory=/opt/voice-ai-relay
-Environment="PATH=/opt/voice-ai-relay/venv/bin"
-ExecStart=/opt/voice-ai-relay/venv/bin/gunicorn \
-    server.main:app \
-    --workers 4 \
-    --worker-class uvicorn.workers.UvicornWorker \
-    --bind 0.0.0.0:8000 \
-    --timeout 300 \
-    --graceful-timeout 30 \
-    --access-logfile /var/log/voice-relay/access.log \
-    --error-logfile /var/log/voice-relay/error.log
-Restart=always
-RestartSec=10
-
-[Install]
-WantedBy=multi-user.target
-
-# 创建日志目录
-sudo mkdir -p /var/log/voice-relay
-sudo chown ubuntu:ubuntu /var/log/voice-relay
-
-# 启动服务
-sudo systemctl daemon-reload
-sudo systemctl enable voice-relay
-sudo systemctl start voice-relay
-
-# 查看状态
-sudo systemctl status voice-relay
-
-# 查看日志
-sudo journalctl -u voice-relay -f
-
-# ==========================================
-# 步骤9: 测试部署
-# ==========================================
-# 测试WebSocket连接
-curl --include \
-     --no-buffer \
-     --header "Connection: Upgrade" \
-     --header "Upgrade: websocket" \
-     --header "Sec-WebSocket-Version: 13" \
-     --header "Sec-WebSocket-Key: 123" \
-     https://your-domain.com/ws
-
-# 测试API
-curl https://your-domain.com/api/health
-
-# ==========================================
-# 步骤10: 监控配置 (可选)
-# ==========================================
-# 安装Prometheus
-wget https://github.com/prometheus/prometheus/releases/download/v2.47.0/prometheus-2.47.0.linux-amd64.tar.gz
-tar xvfz prometheus-*.tar.gz
-cd prometheus-*
-./prometheus --config.file=prometheus.yml &
-
-# 访问监控面板
-open http://your-domain.com:9090
-```
-
-**完整目录结构**：
-```
-/opt/voice-ai-relay/
-├── server/
-│   ├── main.py                 # FastAPI应用入口
-│   ├── core/
-│   │   ├── session.py          # 会话管理
-│   │   ├── pipeline.py         # 处理管道
-│   │   └── callback.py         # 回调系统
+voice-ai-relay/
+├── docker-compose.yml       # 编排文件
+├── Dockerfile               # 应用镜像
+├── .env                     # 环境变量
+├── requirements.txt         # Python依赖
+├── server/                  # 后端代码
+│   ├── main.py
 │   ├── processors/
-│   │   ├── vad.py              # VAD处理器
-│   │   ├── asr.py              # ASR处理器
-│   │   ├── llm.py              # LLM处理器
-│   │   └── tts.py              # TTS处理器
-│   ├── api/
-│   │   ├── websocket.py        # WebSocket路由
-│   │   └── http.py             # HTTP API
-│   └── utils/
-│       ├── logger.py           # 日志配置
-│       └── metrics.py          # 指标统计
-├── client/web/
-│   ├── index.html              # 主页面
-│   ├── app.js                  # 应用逻辑
-│   └── styles.css              # 样式
-├── config/
-│   ├── config.yaml             # 主配置
-│   └── logging.yaml            # 日志配置
-├── tests/
-│   ├── test_vad.py
-│   ├── test_asr.py
-│   └── test_integration.py
-├── docs/
-│   ├── README.md
-│   ├── DESIGN.md
-│   └── PROTOCOL.md
-├── .env                        # 环境变量
-├── requirements.txt            # Python依赖
-├── Dockerfile                  # Docker镜像
-└── docker-compose.yml          # Docker编排
+│   └── ...
+├── client/web/              # 前端代码
+│   ├── index.html
+│   ├── app.js
+│   └── styles.css
+└── config/
+    └── config.yaml
 ```
 
----
+#### docker-compose.yml
 
-(继续下一部分：集群部署 + 性能优化 + 实施路线图...)
-
-#### 方案2：集群部署 (适合生产/大规模应用)
-
-**架构图**：
-```
-                        Internet
-                            │
-                            ↓
-              ┌─────────────────────────┐
-              │  Nginx 负载均衡 (×2)     │
-              │  • 主备模式 (Keepalived)│
-              │  • VIP: 1个浮动IP       │
-              │  • 健康检查             │
-              └───────┬─────────────────┘
-                      │
-        ┌─────────────┼─────────────┐
-        ↓             ↓             ↓
-    ┌───────┐    ┌───────┐    ┌───────┐
-    │ App 1 │    │ App 2 │    │ App 3 │
-    │ 8核16G│    │ 8核16G│    │ 8核16G│
-    │FastAPI│    │FastAPI│    │FastAPI│
-    │+GPU   │    │+GPU   │    │+GPU   │
-    └───┬───┘    └───┬───┘    └───┬───┘
-        │            │            │
-        └────────────┼────────────┘
-                     ↓
-            ┌─────────────────┐
-            │ Redis Cluster   │
-            │ • 3主3从        │
-            │ • 哨兵模式      │
-            │ • Session共享   │
-            └─────────────────┘
-                     │
-                     ↓
-            ┌─────────────────┐
-            │ Prometheus      │
-            │ • 指标收集      │
-            │ • 告警          │
-            └─────────────────┘
-```
-
-**配置建议**：
 ```yaml
-# 负载均衡器 (×2，主备)
-规格: 2核4G
-成本: ¥200/月 × 2 = ¥400/月
-软件: Nginx + Keepalived
+version: '3.8'
 
-# 应用服务器 (×3-5)
-规格: 8核16G + GPU(T4 16GB)
-成本: ¥800/月 × 3 = ¥2400/月
-每台并发: 200-300连接
-总并发: 600-1500连接
+services:
+  # Redis
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    restart: always
 
-# Redis集群 (3主3从)
-规格: 4核8G × 6
-成本: ¥300/月 × 6 = ¥1800/月
-模式: 主从 + 哨兵
-持久化: AOF
+  # Voice AI Relay 应用
+  app:
+    build: .
+    ports:
+      - "8080:8080"
+    environment:
+      - OPENAI_API_KEY=${OPENAI_API_KEY}
+      - REDIS_URL=redis://redis:6379
+    volumes:
+      - ./config:/app/config
+      - ./client/web:/app/client/web
+    depends_on:
+      - redis
+    restart: always
 
-# 监控服务器 (×1)
-规格: 2核4G
-成本: ¥200/月
-软件: Prometheus + Grafana + Loki
-
-# 总成本
-月度成本: ¥4800-6000/月
-总并发: 600-1500
-QPS: 100-300
+volumes:
+  redis_data:
 ```
 
-**部署要点**：
-1. **Nginx配置负载均衡**
-2. **Redis哨兵模式保证高可用**
-3. **应用无状态化，session存Redis**
-4. **滚动更新，零停机部署**
-5. **完整监控告警体系**
+#### Dockerfile
 
----
+```dockerfile
+FROM python:3.10-slim
 
-### 4.5.5 性能优化深度策略
+WORKDIR /app
 
-#### 优化目标
+# 安装系统依赖
+RUN apt-get update && apt-get install -y \
+    ffmpeg \
+    && rm -rf /var/lib/apt/lists/*
 
-```
-当前性能 (未优化):
-  端到端延迟: 3000ms
-  单机并发: 50
-  CPU利用率: 80%
+# 安装Python依赖
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
 
-优化目标:
-  端到端延迟: < 1500ms  (提升50%)
-  单机并发: > 300       (提升6倍)
-  CPU利用率: 60%        (降低25%)
-```
+# 下载Whisper模型
+RUN python -c "import whisper; whisper.load_model('base')"
 
----
+# 复制代码
+COPY . .
 
-#### 优化策略1：VAD延迟优化
+# 暴露端口
+EXPOSE 8080
 
-**当前问题**：
-```
-silence_threshold = 20帧 × 30ms = 600ms
-→ 用户说完后需要等待600ms才确认结束
+# 启动命令
+CMD ["gunicorn", "server.main:app", \
+     "--workers", "4", \
+     "--worker-class", "uvicorn.workers.UvicornWorker", \
+     "--bind", "0.0.0.0:8080"]
 ```
 
-**优化方案**：
-```python
-# 方案1：动态阈值
-def adaptive_silence_threshold(speech_duration):
-    """根据语音长度动态调整静音阈值"""
-    if speech_duration < 1000:  # 短句(<1s)
-        return 8   # 240ms快速响应
-    elif speech_duration < 3000:  # 中等(1-3s)
-        return 12  # 360ms
-    else:  # 长句(>3s)
-        return 15  # 450ms
+#### .env
 
-# 方案2：能量衰减检测
-def energy_decay_detection(audio_frames):
-    """检测能量衰减速度，提前判断结束"""
-    recent_energy = [calculate_energy(f) for f in audio_frames[-10:]]
-    if is_rapidly_decreasing(recent_energy):
-        return True  # 提前结束
-    return False
-
-# 方案3：双VAD确认
-def dual_vad_confirmation(webrtc_result, energy_result):
-    """WebRTC + 能量检测，双重确认提高准确率"""
-    if webrtc_result and energy_result:
-        threshold = 8  # 双重确认，可以更激进
-    else:
-        threshold = 12  # 单一信号，保守一些
-    return threshold
-```
-
-**效果**：
-```
-优化前: 600ms
-优化后: 300ms (短句) / 450ms (长句)
-节省: 150-300ms
-```
-
----
-
-#### 优化策略2：ASR速度优化
-
-**当前问题**：
-```
-Whisper base (CPU): RTF=0.5
-处理2秒音频需要: 2s × 0.5 = 1000ms
-```
-
-**优化方案对比**：
-
-| 方案 | RTF | 处理2秒音频 | 成本 | 推荐 |
-|------|-----|-----------|------|------|
-| Whisper base (CPU) | 0.5 | 1000ms | ¥0 | ⭐⭐⭐ |
-| Whisper base (int8量化) | 0.3 | 600ms | ¥0 | ⭐⭐⭐⭐ |
-| Faster-Whisper (CPU) | 0.1 | 200ms | ¥0 | ⭐⭐⭐⭐⭐ |
-| Faster-Whisper (GPU) | 0.05 | 100ms | +¥500/月 | ⭐⭐⭐⭐⭐ |
-
-**实施代码**：
-```python
-# 优化1: 使用faster-whisper
-from faster_whisper import WhisperModel
-
-model = WhisperModel(
-    "base",
-    device="cpu",           # 或 "cuda"
-    compute_type="int8",    # CPU: int8, GPU: float16
-    cpu_threads=4,          # 多线程
-    num_workers=1
-)
-
-# 优化2: 批处理（如果有多个请求）
-async def batch_transcribe(audio_list):
-    """批量识别，提高GPU利用率"""
-    results = []
-    for audio in audio_list:
-        segments, info = model.transcribe(audio, beam_size=5)
-        results.append(segments)
-    return results
-
-# 优化3: 预加载模型到内存
-@lru_cache(maxsize=1)
-def get_asr_model():
-    """缓存模型实例，避免重复加载"""
-    return WhisperModel("base", device="cuda")
-```
-
-**效果**：
-```
-优化前: 1000ms (Whisper base)
-优化后: 100ms (Faster-Whisper + GPU)
-节省: 900ms ✅
-```
-
----
-
-#### 优化策略3：LLM延迟优化
-
-**当前问题**：
-```
-GPT-3.5-turbo:
-  TTFT (首字延迟): 500ms
-  完整生成: 1700ms
-```
-
-**优化方案**：
-
-**1. 流式输出 + 句子级TTS**：
-```python
-async def stream_llm_with_tts(prompt):
-    """LLM流式输出，逐句合成TTS，边生成边播放"""
-    sentence_buffer = ""
-
-    async for chunk in llm.stream_generate(prompt):
-        sentence_buffer += chunk
-
-        # 检测句子结束（。！？\n）
-        if sentence_buffer.endswith(('。', '！', '？', '\n')):
-            # 立即合成这个句子
-            audio = await tts.synthesize(sentence_buffer)
-            await send_audio_to_client(audio)
-
-            sentence_buffer = ""
-
-    # 处理剩余文本
-    if sentence_buffer:
-        audio = await tts.synthesize(sentence_buffer)
-        await send_audio_to_client(audio)
-```
-
-**效果**：
-```
-传统模式:
-  用户等待 = VAD(600) + ASR(500) + LLM(1700) + TTS(200) = 3000ms
-
-流式优化:
-  用户听到声音 = VAD(600) + ASR(500) + LLM_TTFT(500) + TTS(100) = 1700ms
-  感知延迟降低 43%！
-```
-
-**2. 预测性回复（高频问答缓存）**：
-```python
-# 高频问答缓存
-FAQ_CACHE = {
-    "今天天气怎么样": "今天北京晴，温度15-25度，适合出行。",
-    "现在几点了": lambda: f"现在是{datetime.now().strftime('%H:%M')}。",
-    "你叫什么名字": "我是智能语音助手小智，很高兴为您服务。",
-    # ... 更多高频问题
-}
-
-async def smart_reply(user_text):
-    """智能回复：先检查缓存，再调用LLM"""
-    # 精确匹配
-    if user_text in FAQ_CACHE:
-        cached = FAQ_CACHE[user_text]
-        return cached() if callable(cached) else cached
-
-    # 模糊匹配（使用embedding相似度）
-    similar_q = find_similar_question(user_text, FAQ_CACHE.keys())
-    if similar_q and similarity > 0.9:
-        return FAQ_CACHE[similar_q]
-
-    # 调用LLM
-    return await llm.generate(user_text)
-```
-
-**效果**：
-```
-缓存命中率: 30-50%（根据场景）
-缓存响应时间: <10ms
-节省: 1700ms × 40% = 680ms（平均）
-成本节省: API调用减少40%
-```
-
-**3. 提示词优化（减少token）**：
-```python
-# ❌ 冗长提示词
-system_prompt = """
-你是一个非常友好、热情、专业的智能语音助手。
-你需要用简洁、自然、口语化的方式回答用户问题。
-请注意以下几点：
-1. 回答要简短，不超过3句话
-2. 使用口语化的表达
-3. 态度要友好亲切
-4. 避免使用专业术语
-... (200 tokens)
-"""
-
-# ✅ 精简提示词
-system_prompt = """
-你是语音助手。口语化回复，3句话以内，友好自然。
-"""  # (15 tokens)
-
-# 节省: 185 tokens
-# 效果: TTFT降低 20-30%，成本降低 50%
-```
-
----
-
-#### 优化策略4：TTS速度优化
-
-**当前问题**：
-```
-Edge TTS: 200ms（等待完整文本）
-```
-
-**优化方案**：
-
-**1. 句子级合成（边生成边合成）**：
-```python
-async def sentence_level_tts(text_stream):
-    """LLM流式输出，逐句合成"""
-    sentence_buffer = ""
-
-    async for chunk in text_stream:
-        sentence_buffer += chunk
-
-        if is_sentence_end(sentence_buffer):
-            # 立即合成，不等完整文本
-            audio = await tts.synthesize(sentence_buffer)
-            yield audio
-            sentence_buffer = ""
-```
-
-**效果**：
-```
-传统: 等待完整文本(1700ms) + 合成(200ms) = 1900ms
-优化: 每句立即合成，首句 500ms + 100ms = 600ms
-节省: 1300ms感知延迟
-```
-
-**2. 预合成常用词语**：
-```python
-# 预合成高频词语
-PRESYNTH_CACHE = {}
-
-async def presynthesize_common_phrases():
-    """启动时预合成常用短语"""
-    common = [
-        "好的", "明白了", "我知道了", "没问题",
-        "今天", "明天", "现在", "稍等",
-        # ... 更多高频词
-    ]
-
-    for phrase in common:
-        audio = await tts.synthesize(phrase)
-        PRESYNTH_CACHE[phrase] = audio
-
-async def fast_tts(text):
-    """优先使用预合成，不命中再实时合成"""
-    if text in PRESYNTH_CACHE:
-        return PRESYNTH_CACHE[text]  # <1ms
-    return await tts.synthesize(text)  # 200ms
-```
-
----
-
-#### 优化策略5：并发优化
-
-**当前问题**：
-```
-单机并发: 50连接
-瓶颈: CPU密集型任务（Whisper）阻塞事件循环
-```
-
-**优化方案**：
-
-**1. 异步I/O + 进程池**：
-```python
-from concurrent.futures import ProcessPoolExecutor
-import asyncio
-
-# 创建进程池（CPU密集型任务）
-process_pool = ProcessPoolExecutor(max_workers=4)
-
-async def async_whisper_transcribe(audio):
-    """在进程池中运行Whisper，不阻塞主线程"""
-    loop = asyncio.get_event_loop()
-
-    # CPU密集型任务放到进程池
-    result = await loop.run_in_executor(
-        process_pool,
-        whisper_model.transcribe,
-        audio
-    )
-
-    return result
-
-# 主线程可以继续处理其他WebSocket连接
-```
-
-**2. 连接池 + 对象池**：
-```python
-# Redis连接池
-redis_pool = aioredis.ConnectionPool(
-    host='localhost',
-    max_connections=200,  # 重用连接
-    decode_responses=True
-)
-
-# VAD对象池（避免重复初始化）
-class VADPool:
-    def __init__(self, size=20):
-        self.pool = [VADProcessor(config) for _ in range(size)]
-        self.semaphore = asyncio.Semaphore(size)
-
-    async def acquire(self):
-        await self.semaphore.acquire()
-        return self.pool.pop()
-
-    async def release(self, vad):
-        self.pool.append(vad)
-        self.semaphore.release()
-
-vad_pool = VADPool(size=20)
-
-async def process_audio(audio):
-    vad = await vad_pool.acquire()
-    try:
-        result = vad.process(audio)
-        return result
-    finally:
-        await vad_pool.release(vad)
-```
-
-**3. 任务队列（削峰填谷）**：
-```python
-# Redis Stream作为任务队列
-async def enqueue_task(session_id, audio_data):
-    """入队，异步处理"""
-    await redis.xadd(
-        'asr_queue',
-        {'session_id': session_id, 'audio': audio_data}
-    )
-
-async def worker_process_queue():
-    """Worker进程消费队列"""
-    while True:
-        # 批量读取任务
-        messages = await redis.xreadgroup(
-            'asr_group', 'worker1',
-            {'asr_queue': '>'},
-            count=10,
-            block=1000
-        )
-
-        for stream, msg_list in messages:
-            for msg_id, data in msg_list:
-                # 处理ASR
-                result = await asr.recognize(data['audio'])
-                # 发送结果
-                await send_result(data['session_id'], result)
-                # ACK确认
-                await redis.xack('asr_queue', 'asr_group', msg_id)
-```
-
-**效果**：
-```
-优化前:
-  并发: 50连接
-  CPU: 95% (阻塞)
-
-优化后:
-  并发: 300连接 (6倍)
-  CPU: 70% (平滑)
-  内存: +20% (对象池)
-```
-
----
-
-#### 性能测试方案
-
-**测试工具**：
 ```bash
-# 1. WebSocket压测 (使用Artillery)
-npm install -g artillery
+# LLM配置
+OPENAI_API_KEY=sk-xxx     # 你的OpenAI API密钥
 
-# artillery.yml
-config:
-  target: "wss://your-domain.com"
-  phases:
-    - duration: 60
-      arrivalRate: 10  # 每秒10个新连接
-      name: "Warm up"
-    - duration: 300
-      arrivalRate: 50  # 每秒50个新连接
-      name: "Load test"
+# 或使用本地Ollama
+# LLM_PROVIDER=ollama
+# LLM_BASE_URL=http://localhost:11434
 
-scenarios:
-  - name: "Voice conversation"
-    engine: "ws"
-    flow:
-      - send:
-          payload: '{"type":"init"}'
-      - think: 1
-      - send:
-          payload: '{"type":"audio","data":"..."}'
-      - think: 2
+# Redis
+REDIS_URL=redis://redis:6379
 
-# 运行测试
-artillery run artillery.yml
-
-# 2. 监控指标
-# 安装监控
-docker-compose up -d prometheus grafana
-
-# 查看指标
-open http://localhost:3000
+# 日志
+LOG_LEVEL=INFO
 ```
 
-**关键指标**：
-```yaml
-延迟指标:
-  - vad_latency_ms: VAD处理延迟
-  - asr_latency_ms: ASR识别延迟
-  - llm_ttft_ms: LLM首字延迟
-  - tts_latency_ms: TTS合成延迟
-  - e2e_latency_ms: 端到端总延迟
+#### requirements.txt
 
-吞吐指标:
-  - concurrent_sessions: 并发会话数
-  - requests_per_second: 每秒请求数
-  - audio_chunks_per_second: 每秒音频块数
+```txt
+fastapi==0.104.0
+uvicorn[standard]==0.24.0
+gunicorn==21.2.0
+websockets==12.0
+python-multipart==0.0.6
 
-资源指标:
-  - cpu_usage_percent: CPU使用率
-  - memory_usage_mb: 内存使用量
-  - gpu_usage_percent: GPU使用率
-  - network_bandwidth_mbps: 网络带宽
+# AI相关
+openai-whisper==20231117
+# faster-whisper==0.10.0  # 可选，更快
+openai==1.3.0
+edge-tts==6.1.0
+webrtcvad==2.0.10
 
-业务指标:
-  - success_rate: 成功率
-  - error_rate: 错误率
-  - llm_token_usage: LLM Token消耗
-  - cost_per_conversation: 单次对话成本
+# 工具
+redis==5.0.0
+python-dotenv==1.0.0
+pydantic==2.5.0
+numpy==1.24.3
 ```
 
----
-
-### 4.5.6 实施路线图（3个月）
-
-#### Phase 1: MVP开发 (Week 1-3)
-
-**目标**：完成核心功能，验证技术可行性
-
-**Week 1: 基础框架搭建**
-```
-Day 1-2: 环境搭建
-  ☐ 创建Git仓库
-  ☐ 搭建Python虚拟环境
-  ☐ 安装基础依赖 (FastAPI, Redis, etc.)
-  ☐ 配置开发环境 (VSCode, Docker)
-
-Day 3-4: WebSocket服务
-  ☐ FastAPI + WebSocket路由
-  ☐ 连接管理 (connect/disconnect)
-  ☐ 心跳机制 (每30秒)
-  ☐ 消息协议实现 (10种消息类型)
-
-Day 5-7: 前端页面
-  ☐ HTML页面结构
-  ☐ 录音功能 (getUserMedia + AudioContext)
-  ☐ 音频重采样 (48kHz → 16kHz)
-  ☐ WebSocket通信
-  ☐ 音频播放功能
-```
-
-**Week 2: 核心模块开发**
-```
-Day 1-2: VAD模块
-  ☐ 安装webrtcvad
-  ☐ 实现VADProcessor类
-  ☐ 音频块处理 (30ms帧)
-  ☐ 语音开始/结束检测
-  ☐ 单元测试
-
-Day 3-4: ASR模块
-  ☐ 安装Whisper (tiny模型)
-  ☐ 实现ASRProcessor类
-  ☐ PCM16 → WAV转换
-  ☐ 异步识别接口
-  ☐ 测试中英文识别
-
-Day 5-6: LLM模块
-  ☐ OpenAI API集成 (或Ollama)
-  ☐ 实现LLMProcessor类
-  ☐ 流式输出支持
-  ☐ 对话历史管理
-  ☐ 错误重试机制
-
-Day 7: TTS模块
-  ☐ 安装edge-tts
-  ☐ 实现TTSProcessor类
-  ☐ 音色测试 (XiaoxiaoNeural)
-  ☐ MP3编码
-```
-
-**Week 3: 集成测试**
-```
-Day 1-2: 完整流程
-  ☐ 集成所有模块到Pipeline
-  ☐ 端到端测试 (录音 → 识别 → 回复 → 播放)
-  ☐ 修复Bug
-
-Day 3-4: 错误处理
-  ☐ VAD超时处理
-  ☐ ASR识别失败重试
-  ☐ LLM API限流处理
-  ☐ TTS降级方案
-
-Day 5-6: Docker部署
-  ☐ 编写Dockerfile
-  ☐ docker-compose.yml
-  ☐ 一键启动脚本
-  ☐ 部署文档
-
-Day 7: 演示准备
-  ☐ 准备Demo场景
-  ☐ 录制演示视频
-  ☐ 编写README
-  ☐ 项目总结
-```
-
-**交付标准**：
-- ✅ 能完成完整对话流程
-- ✅ 端到端延迟 < 3秒
-- ✅ 基本错误处理
-- ✅ Docker一键部署
-- ✅ 中英文识别准确率 > 85%
-
----
-
-#### Phase 2: 性能优化 (Week 4-6)
-
-**目标**：提升性能和稳定性，支持生产环境
-
-**Week 4: 延迟优化**
-```
-Day 1-2: VAD优化
-  ☐ 实现动态silence_threshold
-  ☐ 能量衰减检测
-  ☐ 双VAD确认机制
-  ☐ 延迟测试 (目标: 300ms)
-
-Day 3-4: ASR优化
-  ☐ 升级到faster-whisper
-  ☐ 模型量化 (int8)
-  ☐ GPU加速 (可选)
-  ☐ 性能对比测试
-
-Day 5-7: LLM优化
-  ☐ 流式输出 + 句子级TTS
-  ☐ 高频问答缓存
-  ☐ 提示词优化
-  ☐ 延迟测试 (目标: 1500ms)
-```
-
-**Week 5: 并发优化**
-```
-Day 1-2: 异步架构
-  ☐ 进程池处理CPU密集任务
-  ☐ Redis连接池
-  ☐ VAD对象池
-  ☐ 并发测试 (目标: 100连接)
-
-Day 3-4: 任务队列
-  ☐ Redis Stream队列
-  ☐ Worker消费者
-  ☐ 削峰填谷测试
-
-Day 5-7: 监控系统
-  ☐ Prometheus集成
-  ☐ Grafana仪表盘
-  ☐ 告警规则配置
-  ☐ 性能分析工具
-```
-
-**Week 6: 稳定性增强**
-```
-Day 1-3: 多模型支持
-  ☐ ASR: Whisper + Azure备用
-  ☐ LLM: GPT-3.5 + 通义千问备用
-  ☐ TTS: Edge + Azure备用
-  ☐ 自动切换逻辑
-
-Day 4-5: 错误恢复
-  ☐ 断线重连
-  ☐ 请求重试 (指数退避)
-  ☐ 降级策略
-  ☐ 熔断器模式
-
-Day 6-7: 压力测试
-  ☐ Artillery压测
-  ☐ 200并发测试
-  ☐ 长连接稳定性测试 (24小时)
-  ☐ 性能报告
-```
-
-**交付标准**：
-- ✅ 端到端延迟 < 1.5秒
-- ✅ 单机并发 > 200
-- ✅ 99%可用性
-- ✅ 完整监控大盘
-
----
-
-#### Phase 3: 生产就绪 (Week 7-9)
-
-**目标**：商业化准备，上线生产环境
-
-**Week 7: 安全与认证**
-```
-Day 1-2: 认证系统
-  ☐ JWT Token生成/验证
-  ☐ 用户注册/登录API
-  ☐ Session管理
-  ☐ Token过期&刷新
-
-Day 3-4: 安全加固
-  ☐ TLS/SSL配置
-  ☐ 限流防护 (rate limit)
-  ☐ DDoS防护
-  ☐ 输入验证&过滤
-
-Day 5-7: 数据持久化
-  ☐ 对话历史存储 (PostgreSQL)
-  ☐ 用户数据管理
-  ☐ 数据备份策略
-  ☐ GDPR合规
-```
-
-**Week 8: 集群部署**
-```
-Day 1-2: 负载均衡
-  ☐ Nginx配置
-  ☐ Keepalived主备
-  ☐ 健康检查
-  ☐ VIP配置
-
-Day 3-4: Redis集群
-  ☐ 主从复制
-  ☐ 哨兵模式
-  ☐ 数据持久化 (AOF)
-  ☐ 故障切换测试
-
-Day 5-7: 应用集群
-  ☐ 3节点部署
-  ☐ 无状态化改造
-  ☐ 滚动更新
-  ☐ 灰度发布
-```
-
-**Week 9: 上线准备**
-```
-Day 1-2: 域名&证书
-  ☐ 域名申请
-  ☐ DNS配置
-  ☐ SSL证书 (Let's Encrypt)
-  ☐ CDN加速 (可选)
-
-Day 3-4: 运维工具
-  ☐ 日志收集 (ELK)
-  ☐ 告警通知 (钉钉/邮件)
-  ☐ 自动化部署 (CI/CD)
-  ☐ 备份脚本
-
-Day 5-7: 上线&验证
-  ☐ 灰度发布 (10% → 50% → 100%)
-  ☐ 监控所有指标
-  ☐ 用户反馈收集
-  ☐ 性能调优
-  ☐ 发布公告
-```
-
-**交付标准**：
-- ✅ 端到端延迟 < 1.5秒
-- ✅ 集群并发 > 500
-- ✅ 99.9%可用性 (SLA)
-- ✅ 完整运维体系
-- ✅ 安全合规
-- ✅ 生产环境稳定运行
-
----
-
-#### Phase 4: 持续优化 (Week 10-12)
-
-**Week 10: 功能增强**
-```
-☐ 多轮对话支持
-☐ 打断功能 (用户可随时打断AI)
-☐ 情感识别 (语音情感分析)
-☐ 多语言支持 (英文、日文等)
-☐ 自定义唤醒词
-```
-
-**Week 11: 业务扩展**
-```
-☐ 回调插件系统
-☐ Webhook集成
-☐ API开放平台
-☐ SDK开发 (iOS/Android)
-☐ 使用文档&API文档
-```
-
-**Week 12: 商业化**
-```
-☐ 定价策略
-☐ 用量统计&计费
-☐ 用户管理后台
-☐ 数据分析报表
-☐ 市场推广
-```
-
----
-
-#### 里程碑检查清单
-
-**Milestone 1: MVP完成 (Week 3)**
-- [ ] 核心功能可用
-- [ ] 延迟 < 3秒
-- [ ] Docker部署
-- [ ] 通过10个测试场景
-
-**Milestone 2: 性能达标 (Week 6)**
-- [ ] 延迟 < 1.5秒
-- [ ] 并发 > 200
-- [ ] 监控大盘上线
-- [ ] 24小时稳定性测试通过
-
-**Milestone 3: 生产就绪 (Week 9)**
-- [ ] 集群部署完成
-- [ ] 域名&SSL配置
-- [ ] SLA 99.9%
-- [ ] 灰度发布成功
-
-**Milestone 4: 正式发布 (Week 12)**
-- [ ] 功能完善
-- [ ] 文档齐全
-- [ ] 用户量 > 100
-- [ ] 收入 > ¥0
-
----
-
-## 附录：快速开始指南
-
-### 5分钟快速体验
+#### 一键启动
 
 ```bash
 # 1. 克隆项目
@@ -2847,26 +1114,224 @@ cd voice-ai-relay
 
 # 2. 配置API密钥
 cp .env.example .env
-vi .env
-# 填写: OPENAI_API_KEY=sk-xxx
+vi .env  # 填写 OPENAI_API_KEY=sk-xxx
 
-# 3. 启动服务 (Docker)
+# 3. 启动（首次会构建镜像，需5-10分钟）
 docker-compose up -d
 
-# 4. 访问应用
+# 4. 查看日志
+docker-compose logs -f app
+
+# 5. 访问
 open http://localhost:8080
 
-# 5. 开始对话
-# 点击"开始录音" → 说话 → 听到回复
+# 停止
+docker-compose down
 ```
 
-### 核心配置文件
+#### 生产部署（可选）
+
+```bash
+# 1. 使用Nginx反向代理 + SSL
+docker-compose -f docker-compose.prod.yml up -d
+
+# 2. 配置域名和SSL
+# docker-compose.prod.yml 中添加:
+services:
+  nginx:
+    image: nginx:alpine
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./nginx.conf:/etc/nginx/nginx.conf
+      - ./ssl:/etc/nginx/ssl
+    depends_on:
+      - app
+```
+
+---
+
+### 4.5.5 性能优化策略
+
+#### 优化目标
+
+```
+当前: 3000ms延迟, 50并发
+目标: 1500ms延迟, 200并发
+```
+
+#### 优化1: VAD动态阈值（600ms → 300ms）
+
+```python
+def adaptive_threshold(speech_duration_ms):
+    """根据语音长度动态调整"""
+    if speech_duration_ms < 1000:
+        return 8   # 短句: 240ms
+    elif speech_duration_ms < 3000:
+        return 12  # 中等: 360ms
+    else:
+        return 15  # 长句: 450ms
+```
+
+#### 优化2: 使用Faster-Whisper（500ms → 100ms）
 
 ```yaml
-# config/config.yaml
+# 安装faster-whisper
+pip install faster-whisper
+
+# 配置
+asr:
+  engine: faster-whisper  # 速度快5倍
+  device: cuda            # 如有GPU
+  compute_type: float16
+```
+
+#### 优化3: LLM流式输出 + 句子级TTS
+
+```python
+async def stream_with_sentence_tts(prompt):
+    """边生成边合成，降低感知延迟"""
+    buffer = ""
+    async for chunk in llm.stream(prompt):
+        buffer += chunk
+        # 检测句子结束
+        if buffer.endswith(('。', '！', '？')):
+            # 立即合成并发送
+            audio = await tts.synthesize(buffer)
+            await websocket.send_json({
+                "type": "voice",
+                "data": base64.b64encode(audio).decode()
+            })
+            buffer = ""
+
+# 效果: 用户在500ms就听到首句回复
+```
+
+#### 优化4: 高频问答缓存
+
+```python
+FAQ_CACHE = {
+    "今天天气怎么样": "今天北京晴，温度15-25度",
+    "现在几点了": lambda: f"现在是{datetime.now():%H:%M}",
+    "你叫什么名字": "我是智能语音助手小智",
+}
+
+async def smart_reply(text):
+    # 精确匹配
+    if text in FAQ_CACHE:
+        return FAQ_CACHE[text]() if callable(FAQ_CACHE[text]) else FAQ_CACHE[text]
+    # 调用LLM
+    return await llm.generate(text)
+
+# 命中率30-50%，节省1700ms
+```
+
+#### 优化5: 并发优化
+
+```python
+# 进程池处理CPU密集任务
+from concurrent.futures import ProcessPoolExecutor
+process_pool = ProcessPoolExecutor(4)
+
+# 异步执行
+async def async_transcribe(audio):
+    loop = asyncio.get_event_loop()
+    return await loop.run_in_executor(
+        process_pool,
+        whisper_model.transcribe,
+        audio
+    )
+
+# 效果: 50 → 200并发
+```
+
+#### 最终效果
+
+```
+优化前: 3000ms, 50并发
+优化后: 1000ms, 200并发
+
+优化点:
+  VAD: 600ms → 300ms
+  ASR: 500ms → 100ms
+  LLM: 1700ms → 500ms(感知)
+  TTS: 200ms → 100ms(句子级)
+```
+
+---
+
+### 4.5.6 实施路线（8周）
+
+#### Week 1-2: MVP开发
+
+```
+✓ FastAPI + WebSocket基础框架
+✓ 前端录音+播放页面
+✓ VAD模块 (WebRTC)
+✓ ASR模块 (Whisper tiny/base)
+✓ LLM模块 (GPT-3.5 或 Ollama)
+✓ TTS模块 (Edge TTS)
+✓ 端到端测试
+
+交付: 能完成对话, 延迟<3秒
+```
+
+#### Week 3-4: Docker化 + 优化
+
+```
+✓ Dockerfile + docker-compose.yml
+✓ 一键部署脚本
+✓ VAD动态阈值优化
+✓ LLM流式输出
+✓ 句子级TTS
+✓ 高频缓存
+
+交付: Docker部署, 延迟<2秒
+```
+
+#### Week 5-6: 性能提升
+
+```
+✓ 升级faster-whisper
+✓ 进程池+对象池
+✓ Redis队列
+✓ 并发测试100+
+✓ 监控(Prometheus)
+
+交付: 延迟<1.5秒, 并发200+
+```
+
+#### Week 7-8: 生产准备
+
+```
+✓ JWT认证
+✓ 限流防护
+✓ 错误处理完善
+✓ 日志系统
+✓ 文档完善
+✓ 开源发布
+
+交付: 生产可用, 文档齐全, 开源
+```
+
+#### 里程碑
+
+- ✅ **M1 (Week 2)**: MVP完成, 能对话
+- ✅ **M2 (Week 4)**: Docker部署, 延迟<2秒
+- ✅ **M3 (Week 6)**: 延迟<1.5秒, 并发200+
+- ✅ **M4 (Week 8)**: 开源发布, 生产可用
+
+---
+
+### 4.5.7 核心配置
+
+#### config/config.yaml
+
+```yaml
 server:
   host: 0.0.0.0
-  port: 8000
+  port: 8080
   workers: 4
 
 vad:
@@ -2874,6 +1339,49 @@ vad:
   mode: 2
   frame_duration: 30
   silence_threshold: 20
+
+asr:
+  engine: whisper         # 或 faster-whisper
+  model: base
+  device: cpu             # 或 cuda
+  language: zh
+
+llm:
+  provider: openai        # 或 ollama / qwen
+  model: gpt-3.5-turbo
+  api_key: ${OPENAI_API_KEY}
+  max_tokens: 150
+  stream: true
+
+tts:
+  engine: edge-tts
+  voice: zh-CN-XiaoxiaoNeural
+
+redis:
+  url: ${REDIS_URL}
+```
+
+---
+
+## 总结
+
+✅ **技术选型**: WebRTC VAD + Whisper + GPT-3.5 + Edge TTS
+✅ **部署**: Docker Compose 一键启动
+✅ **性能**: 延迟<1.5秒, 并发200+
+✅ **成本**: ¥60/月 (仅LLM API费用)
+✅ **开源**: MIT许可, 社区驱动
+
+**立即开始** 🚀
+
+```bash
+git clone https://github.com/your/voice-ai-relay.git
+cd voice-ai-relay
+cp .env.example .env
+# 填写 OPENAI_API_KEY
+docker-compose up -d
+open http://localhost:8080
+```
+
 
 asr:
   engine: whisper
